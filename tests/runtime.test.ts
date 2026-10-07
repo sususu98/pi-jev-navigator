@@ -320,6 +320,41 @@ describe('Pi lifecycle integration', () => {
     expect(ctx.ui.notify.mock.calls).toHaveLength(1);
   });
 
+  it('returns before_agent_start immediately without blocking user prompt display and awaits evaluation in context_with_system', async () => {
+    let resolved = false;
+    let finishEvaluation!: () => void;
+    const evaluationPromise = new Promise<DispatchDecision>((resolve) => {
+      finishEvaluation = () => {
+        resolved = true;
+        resolve(decision('async-task'));
+      };
+    });
+    const h = harness({ evaluate: async () => evaluationPromise });
+    const ctx = context(); ctx.hasUI = true;
+
+    // 1. before_agent_start returns immediately without awaiting evaluatePrompt
+    const beforeStartPromise = h.emit('before_agent_start', { prompt: 'async task' }, ctx);
+    await beforeStartPromise;
+    expect(resolved).toBe(false); // Evaluation is still running in background
+    expect(ctx.ui.setWorkingMessage).toHaveBeenCalledWith('⚡ Jev System One routing...');
+
+    // 2. context_with_system awaits the background promise
+    const original = messages();
+    const contextPromise = h.emit('context_with_system', { messages: original }, ctx);
+
+    // Still not finished before evaluation resolves
+    expect(resolved).toBe(false);
+
+    // Complete background routing
+    finishEvaluation();
+    const result = await contextPromise;
+
+    expect(resolved).toBe(true);
+    expect(result.messages[1].content).toContain('/skills/async-task/SKILL.md');
+    expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
+    expect(ctx.ui.setWorkingMessage).toHaveBeenCalledWith(); // Cleared in finally
+  });
+
   it('redacts the API key from the config command', async () => {
     const h = harness({ cfg: { apiKey: 'FAKE_SECRET' } });
     const ctx = context();

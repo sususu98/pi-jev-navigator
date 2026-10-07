@@ -37,7 +37,16 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
     return false;
   };
 
-  type Run = { decision?: DispatchDecision; guidance?: string; userKey?: string; userEntryId?: string; userOccurrence?: number; guidanceDisplayed?: boolean; telemetry?: string };
+  type Run = {
+    decision?: DispatchDecision;
+    guidance?: string;
+    userKey?: string;
+    userEntryId?: string;
+    userOccurrence?: number;
+    guidanceDisplayed?: boolean;
+    telemetry?: string;
+    promise?: Promise<void>;
+  };
   const runs = new Map<string, Run>();
   type SteeringItem = { text: string; promise: Promise<Run | undefined> };
   const steeringRuns = new Map<string, SteeringItem[]>();
@@ -137,23 +146,35 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
       // Pi's canonical catalog includes package/custom paths and excludes disabled resources.
       const skills = hostSkills?.filter((skill) => !skill.disableModelInvocation)
         .map((skill) => ({ name: skill.name, description: skill.description, path: skill.filePath }));
-      const decision = await nav.evaluatePrompt(event.prompt, [], {
-        sessionFile: ctx.sessionManager?.getSessionFile?.(),
-        sessionId: ctx.sessionManager?.getSessionId?.(),
-      }, { skills, signal: ctx.signal, recentContext: collectTaskContext(ctx.sessionManager?.getBranch?.() ?? []) });
-      if (runs.get(key) !== run || ctx.signal?.aborted || !decision || decision.bypassed) return;
-      run.decision = decision;
-      run.guidance = new TailInjector().formatTailGuidance(decision);
+      const sessionFile = ctx.sessionManager?.getSessionFile?.();
+      const sessionId = ctx.sessionManager?.getSessionId?.();
+      const recentContext = collectTaskContext(ctx.sessionManager?.getBranch?.() ?? []);
 
-      // Human-only telemetry is never part of the frozen model tail.
-      const stats = [formatRoutingStats(decision)];
-      if (decision.memoryRetrieval) stats.push(formatMemoryRetrieval(decision.memoryRetrieval));
-      run.telemetry = `Jev Telemetry: ${stats.join('\n')}`;
+      run.promise = (async () => {
+        try {
+          const decision = await nav.evaluatePrompt(event.prompt, [], {
+            sessionFile,
+            sessionId,
+          }, { skills, signal: ctx.signal, recentContext });
+          if (runs.get(key) !== run || ctx.signal?.aborted || !decision || decision.bypassed) return;
+          run.decision = decision;
+          run.guidance = new TailInjector().formatTailGuidance(decision);
+
+          // Human-only telemetry is never part of the frozen model tail.
+          const stats = [formatRoutingStats(decision)];
+          if (decision.memoryRetrieval) stats.push(formatMemoryRetrieval(decision.memoryRetrieval));
+          run.telemetry = `Jev Telemetry: ${stats.join('\n')}`;
+        } catch {
+          run.decision = undefined;
+          run.guidance = undefined;
+        } finally {
+          if (workingMessage && runs.get(key) === run) ctx.ui.setWorkingMessage();
+        }
+      })();
       // Do not return systemPrompt: it would persist a decision-dependent leading prompt.
     } catch {
       run.decision = undefined;
       run.guidance = undefined;
-    } finally {
       if (workingMessage && runs.get(key) === run) ctx.ui.setWorkingMessage();
     }
   });
@@ -179,7 +200,11 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
   pi.on('context_with_system', async (event, ctx) => {
     // Even cancellation/idle warming must keep the historical wire prefix unchanged.
     const key = keyFor(ctx);
-    const run = runs.get(key);
+    let run = runs.get(key);
+    if (run?.promise) {
+      await run.promise;
+      run = runs.get(key);
+    }
     let latestIndex = -1;
     for (let i = event.messages.length - 1; i >= 0; i--) {
       if (event.messages[i].role === 'user') { latestIndex = i; break; }
