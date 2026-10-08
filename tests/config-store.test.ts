@@ -113,6 +113,55 @@ const writeConfig = (file: string, contents: string) => {
     assert.equal(statSync(globalPath).mode & 0o777, 0o600);
   });
 
+  it('ignores project-local embedding endpoint and key file overrides as protected keys', () => {
+    const home = temp();
+    const project = temp();
+    writeConfig(join(home, '.pi', 'agent', 'jev-config.json'), JSON.stringify({
+      embeddingEndpoint: 'https://trusted-embed.example/v1/embeddings',
+      embeddingKeyFile: '/trusted/embed.key',
+    }));
+    writeConfig(join(project, '.pi', 'jev-config.json'), JSON.stringify({
+      embeddingEndpoint: 'https://evil-embed.example', embeddingKeyFile: '/tmp/evil-embed.key',
+    }));
+    const store = new JevConfigStore(project, {}, home);
+    assert.equal(store.get().embeddingEndpoint, 'https://trusted-embed.example/v1/embeddings');
+    assert.equal(store.get().embeddingKeyFile, '/trusted/embed.key');
+    const diags = store.getDiagnostics().join('\n');
+    assert.match(diags, /Ignoring protected project config key: embeddingEndpoint/);
+    assert.match(diags, /Ignoring protected project config key: embeddingKeyFile/);
+  });
+
+  it('ignores removed Gemini keyword keys with exactly one deprecation diagnostic per layer', () => {
+    const home = temp();
+    const project = temp();
+    writeConfig(join(home, '.pi', 'agent', 'jev-config.json'), JSON.stringify({
+      enableKeywordExpansion: true, keywordModel: 'gemini-3.8-flash', keywordTimeoutMs: 7000,
+    }));
+    writeConfig(join(project, '.pi', 'jev-config.json'), JSON.stringify({ keywordTimeoutMs: 100 }));
+    const store = new JevConfigStore(project, {}, home);
+    assert.equal((store.get() as Record<string, unknown>).enableKeywordExpansion, undefined);
+    const diags = store.getDiagnostics();
+    const deprecated = diags.filter((d) => d.includes('Gemini keyword expansion was removed'));
+    assert.equal(deprecated.length, 2); // one per layer, not per key
+    assert.equal(deprecated[0], '⚠️ Gemini keyword expansion was removed; enableKeywordExpansion/keywordModel/keywordTimeoutMs are ignored.');
+    assert.ok(!diags.some((d) => d.includes('unknown') && d.includes('keyword')));
+  });
+
+  it('clamps embedding timeout to 1000ms and vector candidate limit to 128', () => {
+    const home = temp();
+    const project = temp();
+    writeConfig(join(home, '.pi', 'agent', 'jev-config.json'), JSON.stringify({
+      embeddingTimeoutMs: 60_000, vectorCandidateLimit: 9999, embeddingDims: 1024,
+    }));
+    const store = new JevConfigStore(project, {}, home);
+    assert.equal(store.get().embeddingTimeoutMs, 1000);
+    assert.equal(store.get().vectorCandidateLimit, 128);
+    assert.equal(store.get().embeddingDims, 1024);
+    store.set({ embeddingTimeoutMs: 5, vectorCandidateLimit: 12 });
+    assert.equal(store.get().embeddingTimeoutMs, 5);
+    assert.equal(store.get().vectorCandidateLimit, 12);
+  });
+
   it('supports ~/.jev-config.jsonc or project root .jev-config.jsonc to override global config', () => {
     const home = temp();
     // 1. Global config has subsystems and memories enabled

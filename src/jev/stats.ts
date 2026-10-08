@@ -7,7 +7,10 @@ export function formatTokens(tokens: number): string {
 export function formatMemoryRetrieval(stats: MemoryRetrievalStats): string {
   const scope = stats.project === undefined ? '' : ` | Scope: global${stats.project ? ` + ${stats.project}` : ''}`;
   const targets = stats.targets ? ` | Targets: ${stats.targets.join(', ') || 'none'} (${stats.searchable ?? 0} searchable)` : '';
-  return `Memory: ${stats.eligible.toLocaleString()} eligible → ${stats.candidates} candidates → ${stats.selected} selected | Retrieval: ${stats.latencyMs.toFixed(1)}ms (${stats.status}${stats.budgetLimited ? ', budget-limited' : ''}) | ${formatTokens(stats.estimatedTokens)} estimated${scope}${targets}`;
+  const vector = stats.vector
+    ? ` | Vector: ${stats.vector.hits} hits → ${stats.vector.fused} fused (${stats.vector.status}, ${stats.vector.latencyMs}ms)`
+    : '';
+  return `Memory: ${stats.eligible.toLocaleString()} eligible → ${stats.candidates} candidates → ${stats.selected} selected | Retrieval: ${stats.latencyMs.toFixed(1)}ms (${stats.status}${stats.budgetLimited ? ', budget-limited' : ''}) | ${formatTokens(stats.estimatedTokens)} estimated${scope}${targets}${vector}`;
 }
 
 /** Actual API usage only. Estimates are separate fields, never mixed into these labels. */

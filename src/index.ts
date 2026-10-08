@@ -6,9 +6,8 @@ import { CodeGraphExtractor, isSystemRootOrHome } from './graph/codegraph.js';
 import { GitNexusAdapter } from './graph/gitnexus-adapter.js';
 import { SkillCollector } from './skills/collector.js';
 import { HermesMemoryRetriever } from './memory/hermes-retriever.js';
-import { GeminiKeywordExtractor } from './memory/gemini-keyword-extractor.js';
+import { HermesVectorIndex, resolveEmbeddingKey, type VectorIndexLike, type VectorSearchResult } from './memory/vector-index.js';
 import { boundTaskContext, collectTaskContext, contextualRoutingTask, taskContextStats, type TaskContextMessage, type TaskContextStats } from './memory/task-context.js';
-import { resolveHermesScope, hermesRecallRange } from './memory/hermes-scope.js';
 import { TTLStore } from './cache/ttl-store.js';
 import { JevClient } from './jev/client.js';
 import { JevPrompter } from './jev/prompter.js';
@@ -22,8 +21,8 @@ import { registerRuntimeHooks } from './runtime.js';
 import type { JevNavigatorConfig, DispatchDecision, SkillSummary, MemoryRetrievalStats } from './types.js';
 
 interface SessionMeta { sessionFile?: string; sessionId?: string }
-/** Upstream connections idle longer than this were observed to answer much slower. */
-export const KEYWORD_WARM_IDLE_MS = 90_000;
+/** Background vector-index sync is triggered at most this often per navigator. */
+export const VECTOR_SYNC_INTERVAL_MS = 600_000;
 
 interface EvaluationOptions { skills?: SkillSummary[]; signal?: AbortSignal; recentContext?: TaskContextMessage[] }
 
@@ -33,7 +32,7 @@ export class JevNavigator {
   private gitnexus = new GitNexusAdapter();
   private collector: SkillCollector;
   private memoryRetriever: HermesMemoryRetriever;
-  private keywordExtractor: GeminiKeywordExtractor;
+  private vectorIndex: VectorIndexLike;
   private lastMemoryRetrieval?: MemoryRetrievalStats;
   private ttlStore: TTLStore;
   private client: JevClient;
@@ -41,41 +40,48 @@ export class JevNavigator {
   private injector = new TailInjector();
   private projectRoot: string;
   private lastDecision?: DispatchDecision;
-  private lastKeywordActivity = 0;
-  private keywordWarming?: Promise<boolean>;
+  private lastVectorSyncTrigger = 0;
 
-  constructor(projectRoot: string = process.cwd(), config: JevNavigatorConfig = {}, private homeDir: string = os.homedir(), transport: typeof fetch = globalThis.fetch) {
+  constructor(projectRoot: string = process.cwd(), config: JevNavigatorConfig = {}, private homeDir: string = os.homedir(), transport: typeof fetch = globalThis.fetch, vectorIndex?: VectorIndexLike) {
     this.projectRoot = path.resolve(projectRoot);
     this.configStore = new JevConfigStore(this.projectRoot, config, homeDir);
     const active = this.configStore.get();
     this.collector = new SkillCollector(homeDir);
     this.memoryRetriever = new HermesMemoryRetriever(homeDir);
-    this.keywordExtractor = new GeminiKeywordExtractor(homeDir, transport);
+    this.vectorIndex = vectorIndex ?? new HermesVectorIndex(homeDir, transport);
     this.ttlStore = new TTLStore(this.projectRoot, active.cacheTtlDays);
     this.client = new JevClient(active.endpoint, active.model, active.apiKey, active.keyFilePath, homeDir, transport);
     this.pipeline = new JevDualPipeline(this.client, new JevPrompter());
   }
 
+  private knownSecrets(config: JevNavigatorConfig): string[] {
+    return [...sensitiveValues(config), this.client.getApiKey() ?? '', resolveEmbeddingKey(config, this.homeDir) ?? ''];
+  }
+
   public getConfigStore(): JevConfigStore { return this.configStore; }
   public getConfig(): JevNavigatorConfig { return this.configStore.get(); }
   public getConfigForDisplay(): unknown {
-    return redactSensitive(this.getConfig(), [this.client.getApiKey() ?? '']);
+    const config = this.getConfig();
+    return redactSensitive(config, [this.client.getApiKey() ?? '', resolveEmbeddingKey(config, this.homeDir) ?? '']);
   }
   public hasApiKey(): boolean { return !!this.client.getApiKey(); }
 
   /**
-   * Warm the keyword path (local CPA -> upstream) when the user starts typing after an
-   * idle period, so the next prompt does not pay a cold upstream connection. At most one
-   * in flight; carries no task data and never affects routing decisions.
+   * Fire-and-forget background sync of the Jev-owned vector index. Never runs on
+   * the hot retrieval path; callers may throttle via minIntervalMs.
    */
-  public warmKeywordPath(now: number = Date.now()): boolean {
-    const config = this.configStore.get();
-    if (config.enableMemories === false || config.enableKeywordExpansion === false || !this.hasApiKey()) return false;
-    if (this.keywordWarming || now - this.lastKeywordActivity < KEYWORD_WARM_IDLE_MS) return false;
-    this.lastKeywordActivity = now;
-    this.keywordWarming = this.keywordExtractor.warm({ model: config.keywordModel })
-      .finally(() => { this.keywordWarming = undefined; });
-    return true;
+  public syncVectorIndex(options: { minIntervalMs?: number } = {}): void {
+    const now = Date.now();
+    if (options.minIntervalMs && now - this.lastVectorSyncTrigger < options.minIntervalMs) return;
+    this.lastVectorSyncTrigger = now;
+    void (async () => {
+      try {
+        const config = this.configStore.get();
+        if (config.enableMemories === false || config.enableVectorRecall === false) return;
+        if (!config.embeddingEndpoint?.trim() || !resolveEmbeddingKey(config, this.homeDir)) return;
+        await this.vectorIndex.sync(this.projectRoot, config, { secrets: this.knownSecrets(config) });
+      } catch { /* background index maintenance must never break a session */ }
+    })();
   }
 
   public getOrGenerateCodeGraph(forceRefresh: boolean = false): {
@@ -126,22 +132,22 @@ export class JevNavigator {
     let contextFields: { task_context?: TaskContextStats } = {};
     try {
       if (!this.hasApiKey() || options.signal?.aborted) return null;
-      const secrets = [...sensitiveValues(config), this.client.getApiKey() ?? '',
-        ...sensitiveValues(this.keywordExtractor.resolveCPAConfig())];
+      const secrets = this.knownSecrets(config);
       const recentContext = redactSensitive(boundTaskContext(options.recentContext), secrets) as TaskContextMessage[];
       const safePrompt = redactSensitive(userPrompt, secrets) as string;
       const routingTask = contextualRoutingTask(safePrompt, recentContext);
       contextFields = { task_context: taskContextStats(recentContext) };
-      let keywordPromise: ReturnType<GeminiKeywordExtractor['extract']> | undefined;
-      if (config.enableMemories !== false && config.enableKeywordExpansion !== false) {
-        this.lastKeywordActivity = Date.now();
-        keywordPromise = this.keywordExtractor.extract(safePrompt, {
-          model: config.keywordModel,
-          timeoutMs: config.keywordTimeoutMs,
-          recentContext,
-          memoryRange: hermesRecallRange(resolveHermesScope(this.projectRoot, this.homeDir)),
-          signal: options.signal,
-        });
+      // Vector recall runs concurrently with catalog/graph collection; it never
+      // blocks lexical retrieval and fails open to a lexical-only candidate list.
+      let vectorPromise: Promise<VectorSearchResult> | undefined;
+      if (config.enableMemories !== false && config.enableVectorRecall !== false
+        && config.embeddingEndpoint?.trim()) {
+        const earlier = recentContext.filter(message => message.role === 'user' && !message.anchor);
+        const vectorQuery = safePrompt.trim().length < 20 && earlier.length
+          ? `${earlier[earlier.length - 1].text} / ${safePrompt}` : safePrompt;
+        vectorPromise = this.vectorIndex.search(vectorQuery, this.projectRoot, config,
+          { signal: options.signal, secrets })
+          .catch((): VectorSearchResult => ({ status: 'error', ids: [], latencyMs: 0 }));
       }
 
       const graph = config.enableSubsystems !== false ? this.getOrGenerateCodeGraph() : { dsl: '', estimatedTokens: 0 };
@@ -155,23 +161,16 @@ export class JevNavigator {
         }
       }
 
-      const keywordResult = keywordPromise ? await keywordPromise : undefined;
+      const vectorResult = vectorPromise ? await vectorPromise : undefined;
 
       const retrieval = config.enableMemories !== false
         ? this.memoryRetriever.retrieve(userPrompt, this.projectRoot, {
           maxCandidates: config.memoryCandidateLimit,
           maxTokens: config.memoryCandidateTokens,
           signal: options.signal,
-          extraTerms: keywordResult?.terms,
-          queryGroups: keywordResult?.status === 'ready' ? keywordResult.queryGroups : undefined,
-          targets: keywordResult?.status === 'ready' ? keywordResult.memoryTargets : undefined,
           contextText: recentContext.filter(message => message.role === 'user' && !message.anchor)
             .map(message => message.text).join('\n'),
-          keywordStats: keywordResult ? {
-            terms: keywordResult.terms, queryGroups: keywordResult.queryGroups,
-            latencyMs: keywordResult.latencyMs,
-            status: keywordResult.status,
-          } : undefined,
+          vector: vectorResult,
         }) : undefined;
       this.lastMemoryRetrieval = retrieval?.stats;
       const memories = retrieval?.memories ?? [];
@@ -219,8 +218,7 @@ export class JevNavigator {
       const fd = fs.openSync(path.join(directory, filename), fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
       try {
         fs.fchmodSync(fd, 0o600);
-        const safeEntry = redactSensitive(entry, [...sensitiveValues(this.getConfig()), this.client.getApiKey() ?? '',
-          ...sensitiveValues(this.keywordExtractor.resolveCPAConfig())]);
+        const safeEntry = redactSensitive(entry, this.knownSecrets(this.getConfig()));
         fs.writeFileSync(fd, JSON.stringify(safeEntry) + '\n', 'utf-8');
       } finally { fs.closeSync(fd); }
     } catch { /* logging must never block the agent */ }
@@ -264,6 +262,7 @@ export class JevNavigator {
     const git = resolveGitContext(this.projectRoot);
     const graph = this.getOrGenerateCodeGraph();
     const gitnexus = this.gitnexus.checkStatus(this.projectRoot);
+    const config = this.getConfig();
     return {
       projectRoot: this.projectRoot, isWorktree: git.isWorktree, worktreeRoot: git.worktreeRoot,
       mainRepoRoot: git.mainRepoRoot, branch: git.branch || 'N/A', apiKeyConfigured: this.hasApiKey(),
@@ -273,6 +272,12 @@ export class JevNavigator {
       memoriesCollected: this.lastMemoryRetrieval?.eligible ??
         (this.getConfig().enableMemories !== false ? this.memoryRetriever.retrieve('', this.projectRoot).stats.eligible : 0),
       memoryRetrieval: this.lastMemoryRetrieval,
+      vectorStatus: {
+        enabled: config.enableMemories !== false && config.enableVectorRecall !== false
+          && !!config.embeddingEndpoint?.trim() && !!resolveEmbeddingKey(config, this.homeDir),
+        chunks: this.vectorIndex.chunkCount(),
+        lastSync: this.vectorIndex.lastSyncResult(),
+      },
       cached: graph.fromCache,
       lastRoutingStats: this.lastDecision ? formatRoutingStats(this.lastDecision) : 'No successful routing in this session',
     };
@@ -311,6 +316,7 @@ export default function registerJevNavigatorExtension(
         `• Catalogs: ${status.skillsCollected} standalone skills | ${status.memoriesCollected} eligible memories`,
         `• Cache: ${status.cached ? 'TTL cache' : 'fresh'}`,
         ...(status.memoryRetrieval ? [`• ${formatMemoryRetrieval(status.memoryRetrieval as MemoryRetrievalStats)}`] : []),
+        `• Vector: ${(status.vectorStatus as any)?.enabled ? 'enabled' : 'disabled'} | index ${(status.vectorStatus as any)?.chunks ?? 0} chunks | last sync ${(status.vectorStatus as any)?.lastSync ? `${(status.vectorStatus as any).lastSync.finishedAt} ${(status.vectorStatus as any).lastSync.status}` : 'never'}`,
         `• Last Routing: ${status.lastRoutingStats}`,
         ...diagnostics,
       ].join('\n'), diagnostics.length ? 'warning' : 'info');
@@ -373,4 +379,5 @@ export default function registerJevNavigatorExtension(
 }
 
 export * from './types.js';
-export { CodeGraphExtractor, SkillCollector, TTLStore, JevClient, JevPrompter, TailInjector, HermesMemoryRetriever };
+export { CodeGraphExtractor, SkillCollector, TTLStore, JevClient, JevPrompter, TailInjector, HermesMemoryRetriever, HermesVectorIndex };
+export type { VectorIndexLike, VectorSearchResult, VectorSyncResult, VectorStatus } from './memory/vector-index.js';

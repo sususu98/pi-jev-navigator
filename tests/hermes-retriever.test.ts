@@ -9,7 +9,6 @@ import { JevPrompter } from '../src/jev/prompter.ts';
 import { JevNavigator } from '../src/index.ts';
 import { formatMemoryRetrieval, formatTokens } from '../src/jev/stats.ts';
 import { makeHermesDatabase } from './memory-support.ts';
-import { GeminiKeywordExtractor } from '../src/memory/gemini-keyword-extractor.ts';
 import { put, responseFor } from './support.ts';
 
 let base: string, home: string, root: string;
@@ -168,13 +167,13 @@ describe('read-only Hermes retrieval', () => {
     expect(result.stats.budgetLimited).toBe(true);
   });
 
-  it('keeps keyword and baseline sources bounded and records candidate index identities', () => {
+  it('keeps baseline and prior-context sources bounded and records candidate index identities', () => {
     makeHermesDatabase(home, [
       { content: 'Orchid capsule storage', project: 'CPA' },
       { content: 'worktree boundary', category: 'correction' },
       { content: 'Orchid capsule FOREIGN_SECRET', project: 'other' },
     ]);
-    const result = new HermesMemoryRetriever(home).retrieve('worktree', root, { extraTerms: ['Orchid_capsule'] });
+    const result = new HermesMemoryRetriever(home).retrieve('worktree', root, { contextText: 'Orchid_capsule' });
     expect(result.memories.some(memory => memory.rule.includes('storage'))).toBe(true);
     expect(result.memories.some(memory => memory.rule.includes('boundary'))).toBe(true);
     expect(result.stats.candidateIds).toEqual(result.memories.map(memory => memory.id));
@@ -185,7 +184,7 @@ describe('read-only Hermes retrieval', () => {
   it('leaves recalled memory uninjected when Jev rejects all applicability signals', async () => {
     makeHermesDatabase(home, [{ content: 'Quasar capsule complete constraint', project: 'CPA' }]);
     const nav = new JevNavigator(root, { apiKey: 'FAKE', enableSkills: false, enableSubsystems: false,
-      enableKeywordExpansion: false, logDecisions: false }, home, (async (_url, init) => {
+      logDecisions: false }, home, (async (_url, init) => {
       const request = JSON.parse(String(init?.body));
       const response = responseFor(request);
       for (const id of Object.keys(request.questions).filter(id => id.startsWith('q5_memory_'))) {
@@ -199,10 +198,10 @@ describe('read-only Hermes retrieval', () => {
     expect(result.enrichedPrompt).not.toContain('complete constraint');
   });
 
-  it('does not let a full keyword query catalog replace the baseline task', () => {
+  it('does not let a long prior-context query list displace the baseline task', () => {
     makeHermesDatabase(home, [{ content: 'Quasar must preserve capsule binding', project: 'CPA' }]);
     const extras = Array.from({ length: 6 }, (_, i) => `alpha${i}_beta${i}_gamma${i}_delta${i}`);
-    const result = new HermesMemoryRetriever(home).retrieve('Quasar', root, { extraTerms: extras });
+    const result = new HermesMemoryRetriever(home).retrieve('Quasar', root, { contextText: extras.join(' ') });
     expect(result.memories).toHaveLength(1);
     expect(result.stats.queries).toBeLessThanOrEqual(384);
   });
@@ -229,62 +228,37 @@ describe('read-only Hermes retrieval', () => {
     expect(result.stats.estimatedTokens).toBeLessThanOrEqual(8000);
   });
 
-  it('uses model-derived conjunctions without broadening misses or explicit empty groups', () => {
+  it('fuses in-scope vector recall with the lexical baseline via RRF', () => {
     makeHermesDatabase(home, [
-      { content: 'Orchid capsule tenant isolation', project: 'CPA' },
-      { content: 'Orchid unrelated authentication', project: 'CPA' },
-      { content: 'capsule deployment on unrelated project', project: 'other' },
-      { content: 'capsule unrelated deploy', project: 'CPA' },
+      { content: 'WebSocket lexical and vector overlap', project: 'CPA' },
+      { content: 'unrelated note without matching tokens', project: 'CPA' },
+      { content: 'WebSocket FOREIGN_SECRET', project: 'other' },
+      { content: 'WebSocket second lexical hit', project: 'CPA' },
     ]);
     const retriever = new HermesMemoryRetriever(home);
-    const result = retriever.retrieve('continue', root, { extraTerms: ['Orchid', 'capsule'], queryGroups: [['Orchid', 'capsule']] });
-    expect(result.memories.map(memory => memory.rule)).toEqual(['Orchid capsule tenant isolation']);
-    // A plan with zero hits falls back to the task's own lexical evidence; Jev still judges applicability.
-    const zeroHit = retriever.retrieve('Orchid', root, { queryGroups: [['Orchid', 'absent']] });
-    expect(zeroHit.stats.keywordFallback).toBe('zero-hit');
-    expect(zeroHit.memories.length).toBeGreaterThan(0);
-    expect(retriever.retrieve('continue', root, { queryGroups: [['Orchid', 'absent']] }).memories).toEqual([]);
-    expect(retriever.retrieve('Orchid', root, { extraTerms: ['Orchid'], queryGroups: [] }).memories).toEqual([]);
-    expect(retriever.retrieve('Orchid', root).memories.length).toBeGreaterThan(0);
-    const compound = retriever.retrieve('continue', root, { queryGroups: [['cross-protocol-Orchid_capsule']] });
-    expect(compound.memories.some(memory => memory.rule.includes('tenant isolation'))).toBe(true);
-    expect(compound.memories.some(memory => memory.rule.includes('unrelated'))).toBe(false);
+    const vector = { status: 'ready' as const, latencyMs: 5,
+      ids: ['hermes_2', 'hermes_3', 'hermes_999', 'hermes_1'] };
+    const fused = retriever.retrieve('WebSocket', root, { vector });
+    // A lexically unmatched but in-scope vector id still becomes a candidate.
+    expect(fused.memories.some(memory => memory.id === 'hermes_2')).toBe(true);
+    // Other-project ids are dropped by the same scope filter; deleted ids are ignored.
+    expect(fused.memories.some(memory => memory.id === 'hermes_3')).toBe(false);
+    expect(JSON.stringify(fused)).not.toContain('FOREIGN_SECRET');
+    // Ranked high in both lists wins the fused order.
+    expect(fused.memories[0].id).toBe('hermes_1');
+    expect(fused.stats.vector).toEqual({ status: 'ready', latencyMs: 5, hits: 2, fused: 2 });
+    // Omitting vector ids produces identical candidates to no vector option at all.
+    const baseline = retriever.retrieve('WebSocket', root);
+    const empty = retriever.retrieve('WebSocket', root, { vector: { status: 'ready', latencyMs: 1, ids: [] } });
+    expect(empty.memories).toEqual(baseline.memories);
+    const { vector: _vectorChannel, ...emptyStats } = empty.stats;
+    expect({ ...baseline.stats, latencyMs: 0 }).toEqual({ ...emptyStats, latencyMs: 0 });
+    const failed = retriever.retrieve('WebSocket', root, { vector: { status: 'timeout', latencyMs: 300, ids: [] } });
+    expect(failed.memories).toEqual(baseline.memories);
+    expect(failed.stats.vector).toEqual({ status: 'timeout', latencyMs: 300, hits: 0, fused: 0 });
   });
 
-  it('supports model-planned activity constraints whose memory omits the component name', async () => {
-    makeHermesDatabase(home, [
-      { content: 'Orchid capsule 缓存需要保持历史前缀', target: 'memory', project: 'CPA' },
-      { content: '日志取证必须关联会话标识、请求标识与日志正文', target: 'failure', category: 'preference' },
-      { content: '日志取证无关项目秘密', target: 'failure', project: 'other' },
-      { content: '数据库维护与当前任务无关', target: 'memory', project: 'CPA' },
-      { content: '日志取证工作偏好：每次分析都需附带证据路径', target: 'user', category: 'preference' },
-    ]);
-    const extractor = new GeminiKeywordExtractor(home, (async (_url, init) => {
-      const request = JSON.parse(String(init?.body));
-      const data = JSON.parse(request.contents[0].parts[0].text);
-      expect(data.current_request).toBe('改了思考等级，又掉缓存'.normalize('NFKC'));
-      expect(data.recent_context[0].text).toContain('Orchid capsule');
-      expect(JSON.stringify(request)).not.toContain('日志取证必须关联');
-      return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({
-        needsMemory: true, subject: 'Orchid capsule', terms: ['Orchid capsule', '日志取证'],
-        queryGroups: [['Orchid capsule'], ['日志取证']], memoryTargets: ['memory', 'failure', 'user'],
-      }) }] } }] });
-    }) as typeof fetch, { baseUrl: 'http://example.invalid', apiKey: 'FAKE' });
-    const plan = await extractor.extract('改了思考等级，又掉缓存', {
-      recentContext: [{ role: 'user', text: '继续分析 Orchid capsule 的请求日志，排查缓存异常' }],
-    });
-    expect(plan.status).toBe('ready');
-    const result = new HermesMemoryRetriever(home).retrieve('改了思考等级，又掉缓存', root, {
-      queryGroups: plan.queryGroups, targets: plan.memoryTargets,
-    });
-    expect(result.stats.candidateIds?.sort()).toEqual(['hermes_1', 'hermes_2', 'hermes_5']);
-    expect(result.memories.find(memory => memory.id === 'hermes_5')?.sourceTarget).toBe('user');
-    expect(result.memories.find(memory => memory.id === 'hermes_2')?.sourceTarget).toBe('failure');
-    expect(JSON.stringify(result)).not.toContain('无关项目秘密');
-    expect(result.stats.estimatedTokens).toBeLessThanOrEqual(8000);
-  });
-
-  it('uses prior user requests only for the mechanical fallback', () => {
+  it('uses prior user requests only for the mechanical baseline', () => {
     makeHermesDatabase(home, [
       { content: 'Orchid capsule tenant isolation', target: 'memory', project: 'CPA' },
       { content: 'unrelated database note', target: 'memory', project: 'CPA' },
@@ -293,11 +267,6 @@ describe('read-only Hermes retrieval', () => {
     expect(retriever.retrieve('continue', root).memories).toEqual([]);
     const fallback = retriever.retrieve('continue', root, { contextText: 'Implement Orchid capsule' });
     expect(fallback.memories.map(memory => memory.rule)).toEqual(['Orchid capsule tenant isolation']);
-    const zeroHit = retriever.retrieve('continue', root, { queryGroups: [['absent subject']], contextText: 'Implement Orchid capsule' });
-    expect(zeroHit.stats.keywordFallback).toBe('zero-hit');
-    expect(zeroHit.memories.map(memory => memory.rule)).toEqual(['Orchid capsule tenant isolation']);
-    // A successful model plan stays authoritative; an empty plan never broadens through context.
-    expect(retriever.retrieve('continue', root, { queryGroups: [], contextText: 'Implement Orchid capsule' }).memories).toEqual([]);
   });
 
   it('quotes lexical queries, bounds input and honors cancellation/zero budgets', () => {

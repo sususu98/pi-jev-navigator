@@ -107,16 +107,19 @@ export interface MemoryRetrievalStats {
   latencyMs: number; estimatedTokens: number; queries: number; budgetLimited: boolean;
   /** Ordered manifest: q5_memory_<index> maps to this stable Hermes ID. */
   candidateIds?: string[];
-  keywordTerms?: string[];
-  keywordQueryGroups?: string[][];
   /** Hermes-eligible scope versus the optional target-filtered search pool. */
   project?: string | null;
   targets?: Array<'memory' | 'user' | 'failure' | 'project'>;
   searchable?: number;
-  keywordLatencyMs?: number;
-  keywordStatus?: 'ready' | 'bypassed' | 'timeout' | 'error';
-  /** Set when a non-empty model plan matched nothing and the mechanical baseline ran. */
-  keywordFallback?: 'zero-hit';
+  /** Vector recall channel; present whenever a vector search was attempted. */
+  vector?: {
+    status: 'ready' | 'timeout' | 'error' | 'model_mismatch' | 'unavailable' | 'disabled' | 'busy';
+    latencyMs: number;
+    /** In-scope vector hits that passed the scope/existence filter. */
+    hits: number;
+    /** Final candidates that originated from the vector ranking. */
+    fused: number;
+  };
 }
 
 export interface DispatchDecision {
@@ -187,12 +190,20 @@ export interface JevNavigatorConfig {
   memoryCandidateLimit?: number;
   /** Serialized independent Noul memory-question budget, estimated tokens (default 8000). */
   memoryCandidateTokens?: number;
-  /** Whether to use fast Gemini upstream to expand memory search queries (default true). */
-  enableKeywordExpansion?: boolean;
-  /** Upstream model for memory keyword expansion (default 'gemini-3.8-flash'). */
-  keywordModel?: string;
-  /** Maximum time budget for memory keyword extraction before fallback (default 7000ms). */
-  keywordTimeoutMs?: number;
+  /** Whether Hermes recall may use the LanceDB vector index (default true; needs embeddingEndpoint). */
+  enableVectorRecall?: boolean;
+  /** OpenAI-compatible embeddings endpoint; global config only. Unset disables vector recall. */
+  embeddingEndpoint?: string;
+  /** Path to the embedding API key file; global config only (default '~/.pi/agent/secrets/embedding.key'). */
+  embeddingKeyFile?: string;
+  /** Embedding model that must be returned verbatim by the endpoint (default 'unsloth/embeddinggemma-2-GGUF'). */
+  embeddingModel?: string;
+  /** Expected embedding vector dimensions (default 768). */
+  embeddingDims?: number;
+  /** Per-request embedding timeout, clamped to 1000ms (default 300). */
+  embeddingTimeoutMs?: number;
+  /** Vector recall candidates fused with lexical results, clamped to 128 (default 40). */
+  vectorCandidateLimit?: number;
   cacheTtlDays?: number;
   logDecisions?: boolean;
   ignoreDirs?: string[];

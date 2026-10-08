@@ -6,14 +6,15 @@ import { JevNavigatorConfig, ExecutionMode } from '../types.js';
 import { resolveGitContext } from '../graph/git.js';
 import { isProtectedConfigPath, writeSafeConfig } from './safe-file.js';
 import { redactSensitive, sensitiveValues } from './redact.js';
-import { DEFAULT_KEYWORD_MODEL, DEFAULT_KEYWORD_TIMEOUT_MS } from '../memory/gemini-keyword-extractor.js';
+import { resolveEmbeddingKey } from '../memory/vector-index.js';
 
 export const { applyEdits, modify, parse } = jsonc;
 export type ParseError = jsonc.ParseError;
 
-export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFilePath' | 'endpoint' | 'model' | 'projects'>> & {
+export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFilePath' | 'endpoint' | 'model' | 'projects' | 'embeddingEndpoint'>> & {
   endpoint: string;
   model: string;
+  embeddingEndpoint?: string;
   projects?: JevNavigatorConfig['projects'];
 } = {
   endpoint: 'https://api.typesafe.ai/v1/systemone',
@@ -31,9 +32,12 @@ export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFi
   memoryApplicabilityThreshold: 0.75,
   memoryCandidateLimit: 64,
   memoryCandidateTokens: 8000,
-  enableKeywordExpansion: true,
-  keywordModel: DEFAULT_KEYWORD_MODEL,
-  keywordTimeoutMs: DEFAULT_KEYWORD_TIMEOUT_MS,
+  enableVectorRecall: true,
+  embeddingKeyFile: '~/.pi/agent/secrets/embedding.key',
+  embeddingModel: 'unsloth/embeddinggemma-2-GGUF',
+  embeddingDims: 768,
+  embeddingTimeoutMs: 300,
+  vectorCandidateLimit: 40,
   cacheTtlDays: 7,
   logDecisions: true,
   ignoreDirs: [
@@ -48,11 +52,15 @@ export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFi
   maxScanDepth: 8,
 };
 
-const PROTECTED_PROJECT_KEYS = new Set<keyof JevNavigatorConfig>(['endpoint', 'apiKey', 'keyFilePath']);
+const PROTECTED_PROJECT_KEYS = new Set<keyof JevNavigatorConfig>(['endpoint', 'apiKey', 'keyFilePath', 'embeddingEndpoint', 'embeddingKeyFile']);
+const DEPRECATED_KEYWORD_KEYS = new Set(['enableKeywordExpansion', 'keywordModel', 'keywordTimeoutMs']);
+const DEPRECATED_KEYWORD_DIAGNOSTIC = '⚠️ Gemini keyword expansion was removed; enableKeywordExpansion/keywordModel/keywordTimeoutMs are ignored.';
 const CONFIG_KEYS = new Set<keyof JevNavigatorConfig>([
   'apiKey', 'keyFilePath', 'endpoint', 'model', 'enableTailInjection', 'enableSubsystems',
   'enableSkills', 'enableMemories', 'executionMode', 'timeoutMs',
-  'maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'skillApplicabilityThreshold', 'memoryApplicabilityThreshold', 'memoryCandidateLimit', 'memoryCandidateTokens', 'enableKeywordExpansion', 'keywordModel', 'keywordTimeoutMs', 'cacheTtlDays', 'logDecisions', 'ignoreDirs', 'maxFilesIndexed', 'maxScanDepth',
+  'maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'skillApplicabilityThreshold', 'memoryApplicabilityThreshold', 'memoryCandidateLimit', 'memoryCandidateTokens',
+  'enableVectorRecall', 'embeddingEndpoint', 'embeddingKeyFile', 'embeddingModel', 'embeddingDims', 'embeddingTimeoutMs', 'vectorCandidateLimit',
+  'cacheTtlDays', 'logDecisions', 'ignoreDirs', 'maxFilesIndexed', 'maxScanDepth',
   'projects',
 ]);
 type ConfigKey = keyof JevNavigatorConfig;
@@ -78,7 +86,9 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
     return {};
   }
   const result: Layer = {};
+  let deprecatedKeywordKeySeen = false;
   for (const [rawKey, rawValue] of Object.entries(value)) {
+    if (DEPRECATED_KEYWORD_KEYS.has(rawKey)) { deprecatedKeywordKeySeen = true; continue; }
     if (!CONFIG_KEYS.has(rawKey as ConfigKey)) {
       diagnostics.push(`⚠️ Ignoring unknown ${label} config key: ${rawKey}.`);
       continue;
@@ -88,17 +98,18 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
       ? (typeof rawValue === 'object' && rawValue !== null)
       : key === 'executionMode'
       ? rawValue === 'auto' || rawValue === 'parallel' || rawValue === 'unified'
-      : key === 'apiKey' || key === 'keyFilePath' || key === 'endpoint' || key === 'model' || key === 'keywordModel'
+      : key === 'apiKey' || key === 'keyFilePath' || key === 'endpoint' || key === 'model'
+          || key === 'embeddingEndpoint' || key === 'embeddingKeyFile' || key === 'embeddingModel'
         ? typeof rawValue === 'string' && rawValue.length > 0
-        : ['enableTailInjection', 'enableSubsystems', 'enableSkills', 'enableMemories', 'logDecisions', 'enableKeywordExpansion'].includes(key)
+        : ['enableTailInjection', 'enableSubsystems', 'enableSkills', 'enableMemories', 'logDecisions', 'enableVectorRecall'].includes(key)
           ? typeof rawValue === 'boolean'
           : key === 'ignoreDirs'
             ? Array.isArray(rawValue) && rawValue.every((item) => typeof item === 'string')
             : typeof rawValue === 'number' && Number.isFinite(rawValue) &&
               (key === 'skillApplicabilityThreshold' || key === 'memoryApplicabilityThreshold'
                 ? rawValue > 0.5 && rawValue <= 1
-                : (key === 'timeoutMs' || key === 'keywordTimeoutMs') ? Number.isSafeInteger(rawValue) && rawValue > 0
-                : ['maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'memoryCandidateLimit', 'memoryCandidateTokens'].includes(key) ? Number.isSafeInteger(rawValue) && rawValue >= 0
+                : (key === 'timeoutMs' || key === 'embeddingTimeoutMs' || key === 'embeddingDims') ? Number.isSafeInteger(rawValue) && rawValue > 0
+                : ['maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'memoryCandidateLimit', 'memoryCandidateTokens', 'vectorCandidateLimit'].includes(key) ? Number.isSafeInteger(rawValue) && rawValue >= 0
                   : rawValue >= 0);
     if (!valid) {
       diagnostics.push(`⚠️ Ignoring invalid ${label} config value for ${key}.`);
@@ -107,8 +118,12 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
     if (key === 'maxMemoryGuards') {
       diagnostics.push('⚠️ maxMemoryGuards no longer limits routing candidates; use memoryCandidateLimit/memoryCandidateTokens for retrieval, maxInjectedMemoryGuards for tail output and enableMemories to disable routing.');
     }
-    result[key] = rawValue as never;
+    const clamped = key === 'embeddingTimeoutMs' ? Math.min(rawValue as number, 1000)
+      : key === 'vectorCandidateLimit' ? Math.min(rawValue as number, 128)
+      : rawValue;
+    result[key] = clamped as never;
   }
+  if (deprecatedKeywordKeySeen) diagnostics.push(DEPRECATED_KEYWORD_DIAGNOSTIC);
   return result;
 }
 
@@ -144,6 +159,7 @@ export class JevConfigStore {
   public getDiagnostics(): string[] {
     return redactSensitive(this.diagnostics, [
       ...sensitiveValues(this.config), process.env.TYPESAFE_API_KEY ?? '', process.env.JEV_API_KEY ?? '',
+      resolveEmbeddingKey(this.config, this.homeDir) ?? '',
     ]) as string[];
   }
 

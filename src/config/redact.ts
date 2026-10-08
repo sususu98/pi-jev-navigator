@@ -18,6 +18,25 @@ export function sensitiveValues(value: unknown): string[] {
   return [...secrets];
 }
 
+const SECRET_PATTERNS: RegExp[] = [
+  /sk-[A-Za-z0-9_-]{16,}/g,
+  /gh[pousr]_[A-Za-z0-9]{20,}/g,
+  /github_pat_[A-Za-z0-9_]{20,}/g,
+  /AKIA[0-9A-Z]{16}/g,
+  /xox[baprs]-[A-Za-z0-9-]{10,}/g,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{20,}/g,
+  /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/g,
+  /\$argon2(?:id|i|d)\$[^\s'"]+/g,
+  /\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}/g,
+];
+
+/** Masks well-known secret formats before text leaves the machine or is persisted. */
+export function redactSecretPatterns(text: string): string {
+  let out = text;
+  for (const pattern of SECRET_PATTERNS) out = out.replace(pattern, '[REDACTED]');
+  return out;
+}
+
 /** Return a detached display/log copy; never modify trusted configuration or routing data. */
 export function redactSensitive(value: unknown, knownSecrets: Iterable<string> = []): unknown {
   const secrets = [...new Set([...knownSecrets, ...sensitiveValues(value)].filter(Boolean))]

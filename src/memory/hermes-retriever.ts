@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { resolveHermesScope, HERMES_MEMORY_TARGETS, type HermesMemoryTarget } from './hermes-scope.js';
+import { resolveHermesScope, HERMES_MEMORY_TARGETS } from './hermes-scope.js';
 import { buildMemoryQuestions } from '../jev/prompter.js';
 import type { MemoryGuard, MemoryRetrievalStats } from '../types.js';
 
@@ -14,17 +14,13 @@ export interface RetrievalOptions {
   maxCandidates?: number;
   maxTokens?: number;
   signal?: AbortSignal;
-  extraTerms?: string[];
-  /** Model-derived precise lexical conjunctions. Empty ready groups intentionally recall nothing. */
-  queryGroups?: string[][];
-  targets?: HermesMemoryTarget[];
-  /** Bounded prior user requests; used only by the mechanical fallback (no model plan, or a plan with zero hits). */
   contextText?: string;
-  keywordStats?: {
-    terms?: string[];
-    queryGroups?: string[][];
-    latencyMs?: number;
-    status?: 'ready' | 'bypassed' | 'timeout' | 'error';
+  /** Vector recall channel outcome. `ids` are ranked `hermes_<id>` strings; only
+   * `ready` results with ids fuse into candidates. Similarity is recall, not relevance. */
+  vector?: {
+    status: 'ready' | 'timeout' | 'error' | 'model_mismatch' | 'unavailable' | 'disabled' | 'busy';
+    latencyMs: number;
+    ids?: string[];
   };
 }
 export interface RetrievalResult { memories: MemoryGuard[]; stats: MemoryRetrievalStats }
@@ -155,12 +151,11 @@ export class HermesMemoryRetriever {
       const scope = resolveHermesScope(projectRoot, this.homeDir);
       const file = path.join(scope.memoryDir, 'sessions.db');
       stats.project = scope.project;
-      const targets = options.targets ?? [...HERMES_MEMORY_TARGETS];
-      if (targets.some(target => !HERMES_MEMORY_TARGETS.includes(target))) throw new Error('Invalid memory target');
-      stats.targets = [...new Set(targets)];
+      const targets = [...HERMES_MEMORY_TARGETS];
+      stats.targets = [...targets];
       const targetConditions = targets.map(target => target === 'project'
         ? "(m.target = 'memory' AND m.project IS NOT NULL)" : `m.target = '${target}'`);
-      const targetFilter = targetConditions.length ? ` AND (${targetConditions.join(' OR ')})` : ' AND 0';
+      const targetFilter = ` AND (${targetConditions.join(' OR ')})`;
       if (!fs.existsSync(file)) { stats.status = 'unavailable'; return { memories: [], stats }; }
       db = new DatabaseSync(file, { readOnly: true });
       db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 0; BEGIN');
@@ -174,47 +169,20 @@ export class HermesMemoryRetriever {
       stats.eligible = Number(count.n);
       stats.searchable = Number((db.prepare(`SELECT count(*) AS n FROM memories m
         WHERE (m.project IS NULL OR m.project = ?)${targetFilter}`).get(project) as { n: number }).n);
-      const preciseQueries = options.queryGroups?.slice(0, 4).filter(group => Array.isArray(group)
-        && group.length >= 1 && group.length <= 3 && group.every(term => typeof term === 'string'
-          && term.trim().length >= 3 && term.trim().length <= 32))
-        .map(group => group.map(term => {
-          const normalized = term.normalize('NFKC').trim();
-          const quote = (value: string) => `"${value.replace(/"/g, '""')}"`;
-          // Mechanical phrase variants preserve at least two adjacent components
-          // of a compound anchor. Never relax it into independent broad OR words.
-          const parts = normalized.replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, '$1 $2')
-            .match(/[\p{Script=Latin}\p{N}]+|[\p{Script=Han}]+|[\p{L}\p{N}]+/gu)?.slice(0, 12) ?? [];
-          const phrases = [...new Set([normalized, ...parts.slice(1).map((part, i) => `${parts[i]} ${part}`)])];
-          return `(${phrases.map(quote).join(' OR ')})`;
-        }).join(' AND '));
-      // Successful anchored recall is not mixed with broad OR queries; only a plan
-      // with zero hits falls back. Missing/failed expansion uses the mechanical baseline.
-      const keywordQueries = new Set(preciseQueries ?? buildMemoryQueries('', options.extraTerms));
-      // Without a model plan, short follow-ups ("continue", "fix it") still recall
-      // through prior user requests. Current-request views keep first priority.
-      const mechanicalBaseline = () => {
-        const currentQueries = buildMemoryQueries(task);
-        const contextQueries = options.contextText?.trim() ? buildMemoryQueries(options.contextText) : [];
-        const baselineSet = new Set<string>();
-        for (let i = 0; i < Math.max(currentQueries.length, contextQueries.length); i++) {
-          if (currentQueries[i]) baselineSet.add(currentQueries[i]);
-          if (contextQueries[i]) baselineSet.add(contextQueries[i]);
-        }
-        return [...baselineSet];
-      };
-      const baselineQueries = preciseQueries === undefined ? mechanicalBaseline() : [];
+      // Mechanical baseline: the current request plus prior user context. Short
+      // follow-ups ("continue", "fix it") still recall through earlier requests.
       const querySet = new Set<string>();
-      const expandedQueries = [...keywordQueries];
-      for (let i = 0; i < Math.max(baselineQueries.length, expandedQueries.length); i++) {
-        if (baselineQueries[i]) querySet.add(baselineQueries[i]);
-        if (expandedQueries[i]) querySet.add(expandedQueries[i]);
+      const currentQueries = buildMemoryQueries(task);
+      const contextQueries = options.contextText?.trim() ? buildMemoryQueries(options.contextText) : [];
+      for (let i = 0; i < Math.max(currentQueries.length, contextQueries.length); i++) {
+        if (currentQueries[i]) querySet.add(currentQueries[i]);
+        if (contextQueries[i]) querySet.add(contextQueries[i]);
       }
       const queries = [...querySet].slice(0, 32);
       // Lexical document frequency gives precise views a fair chance before broad
       // boilerplate views. This orders recall only; Jev still decides applicability.
       const fusedRows = new Map<number, Row>();
       const fusedScores = new Map<number, number>();
-      const keywordScores = new Map<number, number>();
       const matchedViews = new Map<number, Map<string, number>>();
       const guardIds = new Set<number>();
       const recall = (queries: string[]): boolean => {
@@ -256,7 +224,6 @@ export class HermesMemoryRetriever {
           // votes. Retain the strongest lexical view; additional hits are not semantics.
           for (const [id, score] of evidence) {
             fusedScores.set(id, Math.max(fusedScores.get(id) ?? 0, weight * score));
-            if (keywordQueries.has(query)) keywordScores.set(id, Math.max(keywordScores.get(id) ?? 0, weight * score));
             let views = matchedViews.get(id);
             if (!views) { views = new Map(); matchedViews.set(id, views); }
             views.set(query, weight * score);
@@ -265,12 +232,6 @@ export class HermesMemoryRetriever {
         return true;
       };
       if (!recall(queries)) { stats.status = 'cancelled'; return { memories: [], stats }; }
-      // A model plan that matches nothing must not hide the task's own lexical
-      // evidence. A deliberate empty plan (needsMemory=false) still recalls nothing.
-      if (preciseQueries?.length && !fusedRows.size) {
-        stats.keywordFallback = 'zero-hit';
-        if (!recall(mechanicalBaseline().slice(0, 32))) { stats.status = 'cancelled'; return { memories: [], stats }; }
-      }
       // Prefer lexical evidence per serialized byte under the fixed budget. Whole
       // long records remain eligible; they cannot monopolize recall just because
       // a consolidated entry mentions many unrelated identifiers.
@@ -301,9 +262,6 @@ export class HermesMemoryRetriever {
         for (const view of matchedViews.get(best.id)!.keys()) covered.add(view);
       }
       const guards = fused.filter(row => guardIds.has(row.id));
-      const keywordRows = fused.filter(row => keywordScores.has(row.id)).sort((a, b) =>
-        keywordScores.get(b.id)! / Math.sqrt(costs.get(b.id)!)
-        - keywordScores.get(a.id)! / Math.sqrt(costs.get(a.id)!) || a.id - b.id);
       const baselineRows = [...guards.slice(0, 1), ...diversified, ...remaining.values()];
       // Scope diversity remains a recall invariant even when fresh leaders all
       // belong to one scope. Interleave ranked scopes, without semantic filtering.
@@ -314,16 +272,63 @@ export class HermesMemoryRetriever {
         return Array.from({ length: Math.max(projectRows.length, globalRows.length) }, (_, i) =>
           [projectRows[i], globalRows[i]].filter((row): row is Row => !!row)).flat();
       };
-      const bounded = boundMemoryCandidates([fairScopes(keywordRows), fairScopes(baselineRows)], maxCandidates, maxTokens);
+      const lexical: Row[] = [];
+      const lexicalSeen = new Set<number>();
+      for (const row of fairScopes(baselineRows)) {
+        // A row can appear both as the protected guard slot and in coverage
+        // order; the ranked channel is its first position, like the old dedupe.
+        if (!lexicalSeen.has(row.id)) { lexicalSeen.add(row.id); lexical.push(row); }
+      }
+      // Vector similarity is a second recall channel fused by reciprocal rank;
+      // it never decides relevance — Jev still sees the bounded fused list.
+      const vectorIds = options.vector?.status === 'ready' ? options.vector.ids ?? [] : [];
+      const vectorRows: Row[] = [];
+      if (vectorIds.length) {
+        const numericIds = [...new Set(vectorIds
+          .map(id => /^hermes_(\d+)$/.exec(id)?.[1])
+          .filter((id): id is string => !!id)
+          .map(Number))];
+        if (numericIds.length) {
+          // Reload by id under the identical scope filter: out-of-scope or
+          // deleted vector ids are dropped, never silently surfaced.
+          const rows = db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+            FROM memories m WHERE m.id IN (${numericIds.map(() => '?').join(',')})
+            AND (m.project IS NULL OR m.project = ?)`)
+            .all(...numericIds, project) as unknown as Row[];
+          const byId = new Map(rows.map(row => [row.id, row]));
+          for (const id of numericIds) {
+            const row = byId.get(id);
+            if (row) vectorRows.push(row);
+          }
+        }
+      }
+      const ranked = vectorIds.length
+        ? (() => {
+          const scores = new Map<number, { row: Row; score: number }>();
+          for (const list of [lexical, vectorRows]) {
+            list.forEach((row, rank) => {
+              const entry = scores.get(row.id) ?? { row, score: 0 };
+              entry.score += 1 / (60 + rank + 1); // RRF k=60
+              scores.set(row.id, entry);
+            });
+          }
+          return [...scores.values()]
+            .sort((a, b) => b.score - a.score || a.row.id - b.row.id)
+            .map(entry => entry.row);
+        })()
+        : lexical;
+      const bounded = boundMemoryCandidates([ranked], maxCandidates, maxTokens);
       Object.assign(stats, { retrieved: bounded.retrieved, candidates: bounded.memories.length,
         candidateIds: bounded.memories.map(memory => memory.id),
         budgetLimited: bounded.budgetLimited, estimatedTokens: bounded.estimatedTokens });
       if (!bounded.memories.length) stats.status = 'empty';
-      if (options.keywordStats) {
-        stats.keywordTerms = options.keywordStats.terms;
-        stats.keywordQueryGroups = options.keywordStats.queryGroups;
-        stats.keywordLatencyMs = options.keywordStats.latencyMs;
-        stats.keywordStatus = options.keywordStats.status;
+      if (options.vector) {
+        const vectorIdSet = new Set(vectorIds);
+        stats.vector = {
+          status: options.vector.status, latencyMs: options.vector.latencyMs,
+          hits: vectorRows.length,
+          fused: bounded.memories.filter(memory => vectorIdSet.has(memory.id)).length,
+        };
       }
       return { memories: bounded.memories, stats };
     } catch {

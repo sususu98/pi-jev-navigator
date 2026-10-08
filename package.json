@@ -17,7 +17,7 @@
   ],
   "scripts": {
     "sync:version": "node scripts/sync-version.mjs",
-    "build:ts": "node scripts/sync-version.mjs && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && bun build src/index.ts --outfile dist/index.js --target node --format esm --external @earendil-works/pi-coding-agent && tsc --emitDeclarationOnly",
+    "build:ts": "node scripts/sync-version.mjs && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && bun build src/index.ts --outfile dist/index.js --target node --format esm --external @earendil-works/pi-coding-agent --external @lancedb/lancedb --external apache-arrow && tsc --emitDeclarationOnly",
     "build:native": "node scripts/build-native.mjs",
     "build": "bun run build:ts && bun run build:native",
     "typecheck": "tsc --noEmit",
@@ -63,6 +63,8 @@
     "typescript": "^5.7.3"
   },
   "dependencies": {
+    "@lancedb/lancedb": "0.39.0",
+    "apache-arrow": "18.1.0",
     "jsonc-parser": "^3.3.1",
     "yaml": "^2.9.1"
   }

@@ -183,7 +183,7 @@ describe('Jev candidate mapping and pipeline', () => {
     expect(large?.tokenBreakdown).toEqual({ overviewTokens: 100, catalogTokens: 100, totalTokens: 200, overviewRequests: 1, catalogRequests: 1, totalRequests: 2 });
   });
 
-  it('sends every eligible skill without keyword filtering or truncation', async () => {
+  it('sends every eligible skill without filtering or truncation', async () => {
     const skills = Array.from({ length: 400 }, (_, i) => ({ name: `skill-${i}`, path: `/skills/${i}`, description: `中文技能说明 ${i} ${'detail '.repeat(40)}` }));
     const seen = new Set<string>();
     const transport = (async (_url, init) => {

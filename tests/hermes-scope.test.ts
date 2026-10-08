@@ -81,12 +81,12 @@ describe('Hermes-compatible recall boundaries',()=>{
    {content:'Orchid global preference',target:'user'},
    {content:'Orchid foreign fact',target:'memory',project:'other'},
   ]);const before=fs.readFileSync(file);const retriever=new HermesMemoryRetriever(home);
-  const project=retriever.retrieve('Orchid',root,{targets:['project']});
-  expect(project.memories.map(m=>m.rule)).toEqual(['Orchid project fact']);expect(project.memories[0].sourceTarget).toBe('project');expect(project.stats.eligible).toBe(4);expect(project.stats.searchable).toBe(1);
-  expect(retriever.retrieve('Orchid',root,{targets:['failure']}).memories.map(m=>m.rule)).toEqual(['Orchid project failure']);
-  expect(retriever.retrieve('Orchid',root,{targets:['user']}).memories.map(m=>m.rule)).toEqual(['Orchid global preference']);
-  expect(retriever.retrieve('Orchid',root,{targets:['memory']}).memories).toHaveLength(2);
-  expect(retriever.retrieve('Orchid',root,{targets:[]}).memories).toEqual([]);
+  const project=retriever.retrieve('Orchid',root);
+  expect(project.memories.map(m=>m.rule).sort()).toEqual(['Orchid global fact','Orchid global preference','Orchid project fact','Orchid project failure']);
+  expect(project.memories.find(m=>m.rule==='Orchid project fact')?.sourceTarget).toBe('project');
+  expect(project.memories.find(m=>m.rule==='Orchid project failure')?.sourceTarget).toBe('failure');
+  expect(project.stats.eligible).toBe(4);expect(project.stats.searchable).toBe(4);
+  expect(project.stats.targets).toEqual(['memory','user','failure','project']);
   expect(JSON.stringify(project)).not.toContain('foreign');expect(fs.readFileSync(file)).toEqual(before);
  });
 });

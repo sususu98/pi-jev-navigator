@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import type { JevNavigator } from './index.js';
 import type { DispatchDecision } from './types.js';
 import { TailInjector } from './injector/tail-injector.js';
+import { VECTOR_SYNC_INTERVAL_MS } from './index.js';
 import { formatRoutingStats, formatMemoryRetrieval } from './jev/stats.js';
 import { NavigationTailLedger, navigationMessageKey, type CurrentTail } from './injector/tail-ledger.js';
 import { SessionSkillPolicy } from './injector/skill-policy.js';
@@ -52,7 +53,6 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
   const steeringRuns = new Map<string, SteeringItem[]>();
   const ledger = new NavigationTailLedger(pi);
   const skillPolicy = new SessionSkillPolicy(pi);
-  const warmSubscriptions = new Map<string, () => void>();
   const keyFor = (ctx: ExtensionContext) => JSON.stringify([
     path.resolve(ctx.cwd), ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getSessionFile?.() ?? '',
   ]);
@@ -70,18 +70,9 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
           ctx.ui.setStatus('jev', nav.hasApiKey() ? '⚡ Jev Active' : '⚠️ Jev (No API Key)');
         }
         for (const diagnostic of nav.getConfigStore().getDiagnostics()) ctx.ui.notify(diagnostic, 'warning');
-        // Typing after an idle period warms the keyword path before the prompt is submitted.
-        // Observe only: never consume or rewrite terminal input.
-        warmSubscriptions.get(keyFor(ctx))?.();
-        warmSubscriptions.delete(keyFor(ctx));
-        if (!isJevDisabled(ctx) && typeof ctx.ui.onTerminalInput === 'function') {
-          const cwd = ctx.cwd;
-          warmSubscriptions.set(keyFor(ctx), ctx.ui.onTerminalInput(() => {
-            try { getNavigator(cwd).warmKeywordPath(); } catch { /* best effort */ }
-            return undefined;
-          }));
-        }
       }
+      // Background incremental vector-index sync; never on the hot retrieval path.
+      if (!isJevDisabled(ctx)) nav.syncVectorIndex?.();
     } catch {
       // Missing/unreadable local state must not prevent the main agent from starting.
     }
@@ -288,6 +279,10 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
   pi.on('agent_settled', async (_event, ctx) => {
     runs.delete(keyFor(ctx));
     steeringRuns.delete(keyFor(ctx));
+    if (!isJevDisabled(ctx)) {
+      try { getNavigator(ctx.cwd).syncVectorIndex?.({ minIntervalMs: VECTOR_SYNC_INTERVAL_MS }); }
+      catch { /* background maintenance only */ }
+    }
   });
   pi.on('session_tree', async (_event, ctx) => {
     runs.delete(keyFor(ctx));
@@ -299,7 +294,5 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
     steeringRuns.delete(keyFor(ctx));
     ledger.clearFallback(keyFor(ctx));
     skillPolicy.clear(keyFor(ctx));
-    warmSubscriptions.get(keyFor(ctx))?.();
-    warmSubscriptions.delete(keyFor(ctx));
   });
 }
