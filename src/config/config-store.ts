@@ -11,10 +11,11 @@ import { resolveEmbeddingKey } from '../memory/vector-index.js';
 export const { applyEdits, modify, parse } = jsonc;
 export type ParseError = jsonc.ParseError;
 
-export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFilePath' | 'endpoint' | 'model' | 'projects' | 'embeddingEndpoint'>> & {
+export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFilePath' | 'endpoint' | 'model' | 'projects' | 'embeddingEndpoint' | 'routingBudgetMs'>> & {
   endpoint: string;
   model: string;
   embeddingEndpoint?: string;
+  routingBudgetMs?: number;
   projects?: JevNavigatorConfig['projects'];
 } = {
   endpoint: 'https://api.typesafe.ai/v1/systemone',
@@ -25,6 +26,7 @@ export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFi
   enableMemories: true,
   executionMode: 'auto',
   timeoutMs: 1500,
+  skipLoadedSkills: true,
   maxMemoryGuards: 80, // legacy configuration only; never a routing candidate cutoff
   maxInjectedMemoryGuards: 3,
   maxInjectedSkills: 3,
@@ -57,7 +59,7 @@ const DEPRECATED_KEYWORD_KEYS = new Set(['enableKeywordExpansion', 'keywordModel
 const DEPRECATED_KEYWORD_DIAGNOSTIC = '⚠️ Gemini keyword expansion was removed; enableKeywordExpansion/keywordModel/keywordTimeoutMs are ignored.';
 const CONFIG_KEYS = new Set<keyof JevNavigatorConfig>([
   'apiKey', 'keyFilePath', 'endpoint', 'model', 'enableTailInjection', 'enableSubsystems',
-  'enableSkills', 'enableMemories', 'executionMode', 'timeoutMs',
+  'enableSkills', 'enableMemories', 'executionMode', 'timeoutMs', 'routingBudgetMs', 'skipLoadedSkills',
   'maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'skillApplicabilityThreshold', 'memoryApplicabilityThreshold', 'memoryCandidateLimit', 'memoryCandidateTokens',
   'enableVectorRecall', 'embeddingEndpoint', 'embeddingKeyFile', 'embeddingModel', 'embeddingDims', 'embeddingTimeoutMs', 'vectorCandidateLimit',
   'cacheTtlDays', 'logDecisions', 'ignoreDirs', 'maxFilesIndexed', 'maxScanDepth',
@@ -101,14 +103,14 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
       : key === 'apiKey' || key === 'keyFilePath' || key === 'endpoint' || key === 'model'
           || key === 'embeddingEndpoint' || key === 'embeddingKeyFile' || key === 'embeddingModel'
         ? typeof rawValue === 'string' && rawValue.length > 0
-        : ['enableTailInjection', 'enableSubsystems', 'enableSkills', 'enableMemories', 'logDecisions', 'enableVectorRecall'].includes(key)
+        : ['enableTailInjection', 'enableSubsystems', 'enableSkills', 'enableMemories', 'logDecisions', 'enableVectorRecall', 'skipLoadedSkills'].includes(key)
           ? typeof rawValue === 'boolean'
           : key === 'ignoreDirs'
             ? Array.isArray(rawValue) && rawValue.every((item) => typeof item === 'string')
             : typeof rawValue === 'number' && Number.isFinite(rawValue) &&
               (key === 'skillApplicabilityThreshold' || key === 'memoryApplicabilityThreshold'
                 ? rawValue > 0.5 && rawValue <= 1
-                : (key === 'timeoutMs' || key === 'embeddingTimeoutMs' || key === 'embeddingDims') ? Number.isSafeInteger(rawValue) && rawValue > 0
+                : (key === 'timeoutMs' || key === 'embeddingTimeoutMs' || key === 'embeddingDims' || key === 'routingBudgetMs') ? Number.isSafeInteger(rawValue) && rawValue > 0
                 : ['maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'memoryCandidateLimit', 'memoryCandidateTokens', 'vectorCandidateLimit'].includes(key) ? Number.isSafeInteger(rawValue) && rawValue >= 0
                   : rawValue >= 0);
     if (!valid) {
@@ -118,7 +120,8 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
     if (key === 'maxMemoryGuards') {
       diagnostics.push('⚠️ maxMemoryGuards no longer limits routing candidates; use memoryCandidateLimit/memoryCandidateTokens for retrieval, maxInjectedMemoryGuards for tail output and enableMemories to disable routing.');
     }
-    const clamped = key === 'embeddingTimeoutMs' ? Math.min(rawValue as number, 1000)
+    const clamped = key === 'embeddingTimeoutMs' ? Math.min(rawValue as number, 3000)
+      : key === 'routingBudgetMs' ? Math.min(rawValue as number, 15000)
       : key === 'vectorCandidateLimit' ? Math.min(rawValue as number, 128)
       : rawValue;
     result[key] = clamped as never;

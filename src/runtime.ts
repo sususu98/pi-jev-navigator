@@ -8,6 +8,7 @@ import { formatRoutingStats, formatMemoryRetrieval } from './jev/stats.js';
 import { NavigationTailLedger, navigationMessageKey, type CurrentTail } from './injector/tail-ledger.js';
 import { SessionSkillPolicy } from './injector/skill-policy.js';
 import { collectTaskContext } from './memory/task-context.js';
+import { collectLoadedSkillPaths, computeSkillOutcome } from './skills/loaded-skills.js';
 
 /** Request-local transformations only; never rewrite provider payloads or persisted transcripts. */
 export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: string) => JevNavigator): void {
@@ -47,10 +48,15 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
     guidanceDisplayed?: boolean;
     telemetry?: string;
     promise?: Promise<void>;
+    decisionTs?: number;
+    prompt?: string;
+    sessionId?: string | null;
+    sessionFile?: string | null;
   };
   const runs = new Map<string, Run>();
   type SteeringItem = { text: string; promise: Promise<Run | undefined> };
   const steeringRuns = new Map<string, SteeringItem[]>();
+  const injectedSteeringRuns = new Map<string, Run[]>();
   const ledger = new NavigationTailLedger(pi);
   const skillPolicy = new SessionSkillPolicy(pi);
   const keyFor = (ctx: ExtensionContext) => JSON.stringify([
@@ -88,18 +94,30 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
     const config = nav.getConfig();
     if (!nav.hasApiKey() || config.enableTailInjection === false || ctx.signal?.aborted) return;
 
+    const sessionFile = ctx.sessionManager?.getSessionFile?.();
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    const branch = ctx.sessionManager?.getBranch?.() ?? [];
+    const loadedSkillPaths = collectLoadedSkillPaths(branch, ctx.cwd);
+    const recentContext = collectTaskContext(branch);
+
     const promise = (async (): Promise<Run | undefined> => {
       try {
         const decision = await nav.evaluatePrompt(event.text, [], {
-          sessionFile: ctx.sessionManager?.getSessionFile?.(),
-          sessionId: ctx.sessionManager?.getSessionId?.(),
-        }, { signal: ctx.signal, recentContext: collectTaskContext(ctx.sessionManager?.getBranch?.() ?? []) });
+          sessionFile,
+          sessionId,
+        }, { signal: ctx.signal, recentContext, loadedSkillPaths });
         if (!decision || decision.bypassed) return undefined;
         const guidance = new TailInjector().formatTailGuidance(decision);
         const stats = [formatRoutingStats(decision)];
         if (decision.memoryRetrieval) stats.push(formatMemoryRetrieval(decision.memoryRetrieval));
         const telemetry = `Jev Telemetry: ${stats.join('\n')}`;
-        return { decision, guidance, telemetry };
+        return {
+          decision, guidance, telemetry,
+          decisionTs: decision.decisionTs ?? Date.now(),
+          prompt: event.text,
+          sessionId: sessionId ?? null,
+          sessionFile: sessionFile ?? null,
+        };
       } catch {
         return undefined;
       }
@@ -139,16 +157,24 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
         .map((skill) => ({ name: skill.name, description: skill.description, path: skill.filePath }));
       const sessionFile = ctx.sessionManager?.getSessionFile?.();
       const sessionId = ctx.sessionManager?.getSessionId?.();
-      const recentContext = collectTaskContext(ctx.sessionManager?.getBranch?.() ?? []);
+      const branch = ctx.sessionManager?.getBranch?.() ?? [];
+      const loadedSkillPaths = collectLoadedSkillPaths(branch, ctx.cwd);
+      const recentContext = collectTaskContext(branch);
+
+      run.decisionTs = Date.now();
+      run.prompt = event.prompt;
+      run.sessionId = sessionId ?? null;
+      run.sessionFile = sessionFile ?? null;
 
       run.promise = (async () => {
         try {
           const decision = await nav.evaluatePrompt(event.prompt, [], {
             sessionFile,
             sessionId,
-          }, { skills, signal: ctx.signal, recentContext });
+          }, { skills, signal: ctx.signal, recentContext, loadedSkillPaths });
           if (runs.get(key) !== run || ctx.signal?.aborted || !decision || decision.bypassed) return;
           run.decision = decision;
+          run.decisionTs = decision.decisionTs ?? run.decisionTs;
           run.guidance = new TailInjector().formatTailGuidance(decision);
 
           // Human-only telemetry is never part of the frozen model tail.
@@ -236,6 +262,12 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
               bind: id => { steeringRun.userEntryId = id; },
             });
             activeSteeringRuns.push({ run: steeringRun, index: i });
+            let injectedList = injectedSteeringRuns.get(key);
+            if (!injectedList) {
+              injectedList = [];
+              injectedSteeringRuns.set(key, injectedList);
+            }
+            injectedList.push(steeringRun);
           }
         }
       }
@@ -277,21 +309,62 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
   // turn_end fires after every tool batch; agent_end can precede recovery/continuations.
   // Keep guidance for the whole run, including retries, until Pi's final settle boundary.
   pi.on('agent_settled', async (_event, ctx) => {
-    runs.delete(keyFor(ctx));
-    steeringRuns.delete(keyFor(ctx));
+    const key = keyFor(ctx);
+    const run = runs.get(key);
+    const nav = getNavigator(ctx.cwd);
+    try {
+      const branch = ctx.sessionManager?.getBranch?.() ?? [];
+      if (run?.decision && !run.decision.bypassed) {
+        const recs = run.decision.activatedSkills ?? (run.decision.activatedSkill && run.decision.activatedSkillPath
+          ? [{ name: run.decision.activatedSkill, path: run.decision.activatedSkillPath }] : []);
+        const outcome = computeSkillOutcome(branch, run.userEntryId, recs, ctx.cwd);
+        nav.recordOutcome?.({
+          decisionTs: run.decisionTs ?? run.decision.decisionTs ?? Date.now(),
+          sessionId: run.sessionId ?? ctx.sessionManager?.getSessionId?.() ?? null,
+          sessionFile: run.sessionFile ?? ctx.sessionManager?.getSessionFile?.() ?? null,
+          prompt: run.prompt ?? '',
+          ...outcome,
+        });
+      }
+      const injectedList = injectedSteeringRuns.get(key);
+      if (injectedList && injectedList.length > 0) {
+        for (const sRun of injectedList) {
+          if (sRun.decision && !sRun.decision.bypassed) {
+            const recs = sRun.decision.activatedSkills ?? (sRun.decision.activatedSkill && sRun.decision.activatedSkillPath
+              ? [{ name: sRun.decision.activatedSkill, path: sRun.decision.activatedSkillPath }] : []);
+            const outcome = computeSkillOutcome(branch, sRun.userEntryId, recs, ctx.cwd);
+            nav.recordOutcome?.({
+              decisionTs: sRun.decisionTs ?? sRun.decision.decisionTs ?? Date.now(),
+              sessionId: sRun.sessionId ?? ctx.sessionManager?.getSessionId?.() ?? null,
+              sessionFile: sRun.sessionFile ?? ctx.sessionManager?.getSessionFile?.() ?? null,
+              prompt: sRun.prompt ?? '',
+              ...outcome,
+            });
+          }
+        }
+      }
+    } catch {
+      // Telemetry must never break a turn or throw
+    } finally {
+      runs.delete(key);
+      steeringRuns.delete(key);
+      injectedSteeringRuns.delete(key);
+    }
     if (!isJevDisabled(ctx)) {
-      try { getNavigator(ctx.cwd).syncVectorIndex?.({ minIntervalMs: VECTOR_SYNC_INTERVAL_MS }); }
+      try { nav.syncVectorIndex?.({ minIntervalMs: VECTOR_SYNC_INTERVAL_MS }); }
       catch { /* background maintenance only */ }
     }
   });
   pi.on('session_tree', async (_event, ctx) => {
     runs.delete(keyFor(ctx));
     steeringRuns.delete(keyFor(ctx));
+    injectedSteeringRuns.delete(keyFor(ctx));
     ledger.clearFallback(keyFor(ctx));
   });
   pi.on('session_shutdown', async (_event, ctx) => {
     runs.delete(keyFor(ctx));
     steeringRuns.delete(keyFor(ctx));
+    injectedSteeringRuns.delete(keyFor(ctx));
     ledger.clearFallback(keyFor(ctx));
     skillPolicy.clear(keyFor(ctx));
   });

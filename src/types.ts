@@ -163,6 +163,10 @@ export interface DispatchDecision {
   pipelineMode?: ExecutionMode;
   bypassed?: boolean;
   bypassReason?: string;
+  skillCandidates?: number;
+  skillScores?: Array<{ name: string; p: number }>;
+  timing?: { collect_ms: number; vector_ms: number; jev_ms: number; total_ms: number };
+  decisionTs?: number;
 }
 
 export interface JevNavigatorConfig {
@@ -176,6 +180,10 @@ export interface JevNavigatorConfig {
   enableMemories?: boolean;
   executionMode?: ExecutionMode;
   timeoutMs?: number;
+  /** End-to-end routing deadline in milliseconds (local collection + vector + Jev), clamped to 15000ms. */
+  routingBudgetMs?: number;
+  /** Whether to skip recommending skills already read in the active context (default true). */
+  skipLoadedSkills?: boolean;
   /** @deprecated Use memoryCandidateLimit for retrieval and maxInjectedMemoryGuards for output. */
   maxMemoryGuards?: number;
   /** Maximum Jev-selected constraints appended to the user prompt. */
@@ -200,7 +208,7 @@ export interface JevNavigatorConfig {
   embeddingModel?: string;
   /** Expected embedding vector dimensions (default 768). */
   embeddingDims?: number;
-  /** Per-request embedding timeout, clamped to 1000ms (default 300). */
+  /** Per-request embedding timeout, clamped to 3000ms (default 300). */
   embeddingTimeoutMs?: number;
   /** Vector recall candidates fused with lexical results, clamped to 128 (default 40). */
   vectorCandidateLimit?: number;

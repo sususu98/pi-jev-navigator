@@ -147,14 +147,14 @@ const writeConfig = (file: string, contents: string) => {
     assert.ok(!diags.some((d) => d.includes('unknown') && d.includes('keyword')));
   });
 
-  it('clamps embedding timeout to 1000ms and vector candidate limit to 128', () => {
+  it('clamps embedding timeout to 3000ms and vector candidate limit to 128', () => {
     const home = temp();
     const project = temp();
     writeConfig(join(home, '.pi', 'agent', 'jev-config.json'), JSON.stringify({
       embeddingTimeoutMs: 60_000, vectorCandidateLimit: 9999, embeddingDims: 1024,
     }));
     const store = new JevConfigStore(project, {}, home);
-    assert.equal(store.get().embeddingTimeoutMs, 1000);
+    assert.equal(store.get().embeddingTimeoutMs, 3000);
     assert.equal(store.get().vectorCandidateLimit, 128);
     assert.equal(store.get().embeddingDims, 1024);
     store.set({ embeddingTimeoutMs: 5, vectorCandidateLimit: 12 });

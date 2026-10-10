@@ -152,6 +152,16 @@ export class JevPrompter {
       decision.activatedSkill = decision.activatedSkills[0].name;
       decision.activatedSkillPath = decision.activatedSkills[0].path;
     }
+    decision.skillCandidates = skills.length;
+    decision.skillScores = skills.map((skill, i) => {
+      const answer = answers[`q2_skill_${i}`];
+      if (answer && answer.type === 'noul' && typeof answer.noul === 'number' && Number.isFinite(answer.noul) && answer.noul >= 0.3) {
+        return { name: skill.name, p: answer.noul };
+      }
+      return null;
+    }).filter((item): item is { name: string; p: number } => item !== null)
+      .sort((a, b) => b.p - a.p || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .slice(0, 20);
     const ruleMap = Object.fromEntries(safetyRules.map((rule, i) => [`rule_${i}`, rule]));
     const q3 = answers.q3_safety_guard || answers.q4_safety_guard;
     if (q3?.type === 'choice') {

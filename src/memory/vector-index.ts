@@ -203,7 +203,7 @@ export class HermesVectorIndex implements VectorIndexLike {
     if (!fs.existsSync(dir)) return done('unavailable');
     // Query embedding runs concurrently with opening (or reusing) the table.
     const embeddedPromise = embedTexts([QUERY_PREFIX + queryText], this.transport, config, apiKey!,
-      options.secrets ?? [], Math.min(config.embeddingTimeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS, 1000),
+      options.secrets ?? [], Math.min(config.embeddingTimeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS, 3000),
       options.signal);
     const tablePromise = this.openTableHandle(deps, dir).catch((): undefined => undefined);
     const [table, embedded] = await Promise.all([tablePromise, embeddedPromise]);

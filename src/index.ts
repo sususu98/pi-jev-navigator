@@ -17,6 +17,7 @@ import { redactSensitive, sensitiveValues } from './config/redact.js';
 import { JevDualPipeline } from './jev/pipeline.js';
 import { formatRoutingStats, formatMemoryRetrieval } from './jev/stats.js';
 import { resolveGitContext } from './graph/git.js';
+import { normalizeSkillPath } from './skills/loaded-skills.js';
 import { registerRuntimeHooks } from './runtime.js';
 import type { JevNavigatorConfig, DispatchDecision, SkillSummary, MemoryRetrievalStats } from './types.js';
 
@@ -24,7 +25,12 @@ interface SessionMeta { sessionFile?: string; sessionId?: string }
 /** Background vector-index sync is triggered at most this often per navigator. */
 export const VECTOR_SYNC_INTERVAL_MS = 600_000;
 
-interface EvaluationOptions { skills?: SkillSummary[]; signal?: AbortSignal; recentContext?: TaskContextMessage[] }
+export interface EvaluationOptions {
+  skills?: SkillSummary[];
+  signal?: AbortSignal;
+  recentContext?: TaskContextMessage[];
+  loadedSkillPaths?: Set<string> | string[];
+}
 
 export class JevNavigator {
   private configStore: JevConfigStore;
@@ -130,13 +136,30 @@ export class JevNavigator {
     this.lastDecision = undefined;
     this.lastMemoryRetrieval = undefined;
     let contextFields: { task_context?: TaskContextStats } = {};
+
+    let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+    const budgetController = config.routingBudgetMs !== undefined ? new AbortController() : undefined;
+    if (budgetController && config.routingBudgetMs !== undefined) {
+      budgetTimer = setTimeout(() => {
+        budgetController.abort(new Error('routing budget exceeded'));
+      }, config.routingBudgetMs);
+    }
+
+    const effectiveSignal = budgetController
+      ? (options.signal ? AbortSignal.any([options.signal, budgetController.signal]) : budgetController.signal)
+      : options.signal;
+
+    let skillsSkippedLoaded = 0;
+    let skillsCount = 0;
     try {
-      if (!this.hasApiKey() || options.signal?.aborted) return null;
+      if (!this.hasApiKey() || effectiveSignal?.aborted) return null;
       const secrets = this.knownSecrets(config);
       const recentContext = redactSensitive(boundTaskContext(options.recentContext), secrets) as TaskContextMessage[];
       const safePrompt = redactSensitive(userPrompt, secrets) as string;
       const routingTask = contextualRoutingTask(safePrompt, recentContext);
       contextFields = { task_context: taskContextStats(recentContext) };
+
+      const localCollectionStart = Date.now();
       // Vector recall runs concurrently with catalog/graph collection; it never
       // blocks lexical retrieval and fails open to a lexical-only candidate list.
       let vectorPromise: Promise<VectorSearchResult> | undefined;
@@ -146,7 +169,7 @@ export class JevNavigator {
         const vectorQuery = safePrompt.trim().length < 20 && earlier.length
           ? `${earlier[earlier.length - 1].text} / ${safePrompt}` : safePrompt;
         vectorPromise = this.vectorIndex.search(vectorQuery, this.projectRoot, config,
-          { signal: options.signal, secrets })
+          { signal: effectiveSignal, secrets })
           .catch((): VectorSearchResult => ({ status: 'error', ids: [], latencyMs: 0 }));
       }
 
@@ -156,43 +179,106 @@ export class JevNavigator {
         const candidates = options.skills === undefined ? this.collector.collectSkills(this.projectRoot)
           : [...options.skills, ...this.collector.collectLearnedSkills(this.projectRoot)];
         const names = new Set<string>();
+        const loadedSet = config.skipLoadedSkills !== false && options.loadedSkillPaths
+          ? (options.loadedSkillPaths instanceof Set ? options.loadedSkillPaths : new Set(options.loadedSkillPaths))
+          : undefined;
+
         for (const skill of candidates) {
+          if (loadedSet) {
+            const normalized = normalizeSkillPath(skill.path, this.projectRoot, this.homeDir);
+            if (loadedSet.has(normalized)) {
+              skillsSkippedLoaded++;
+              continue;
+            }
+          }
           if (!names.has(skill.name)) { skills.push(skill); names.add(skill.name); }
         }
       }
+      skillsCount = skills.length;
 
+      const tBeforeVectorAwait = Date.now();
       const vectorResult = vectorPromise ? await vectorPromise : undefined;
+      const vectorWait = Date.now() - tBeforeVectorAwait;
 
       const retrieval = config.enableMemories !== false
         ? this.memoryRetriever.retrieve(userPrompt, this.projectRoot, {
           maxCandidates: config.memoryCandidateLimit,
           maxTokens: config.memoryCandidateTokens,
-          signal: options.signal,
+          signal: effectiveSignal,
           contextText: recentContext.filter(message => message.role === 'user' && !message.anchor)
             .map(message => message.text).join('\n'),
           vector: vectorResult,
         }) : undefined;
       this.lastMemoryRetrieval = retrieval?.stats;
       const memories = retrieval?.memories ?? [];
+      const localCollectionEnd = Date.now();
+      const vector_ms = vectorResult?.latencyMs ?? 0;
+      const collect_ms = Math.max(0, (localCollectionEnd - localCollectionStart) - vectorWait);
+
+      const elapsedLocal = Date.now() - started;
+      if (config.routingBudgetMs !== undefined && (budgetController?.signal.aborted || elapsedLocal >= config.routingBudgetMs)) {
+        const timing = { collect_ms, vector_ms, jev_ms: 0, total_ms: elapsedLocal };
+        this.writeTelemetry(userPrompt, {
+          bypassed: true, bypass_reason: 'routing budget exceeded', latency_ms: elapsedLocal,
+          timing, skill_candidates: skillsCount, skill_scores: [], skills_skipped_loaded: skillsSkippedLoaded,
+          ...contextFields, memory_retrieval: retrieval?.stats,
+        }, sessionMeta);
+        return null;
+      }
+
+      const remainingBudget = config.routingBudgetMs !== undefined
+        ? Math.max(0, config.routingBudgetMs - elapsedLocal)
+        : undefined;
+      const pipelineTimeoutMs = remainingBudget !== undefined
+        ? Math.min(config.timeoutMs ?? 1500, remainingBudget)
+        : config.timeoutMs;
+      const pipelineConfig = remainingBudget !== undefined
+        ? { ...config, timeoutMs: pipelineTimeoutMs }
+        : config;
+
+      const pipelineStart = Date.now();
       const decision = await this.pipeline.execute({
         userPrompt: routingTask, dsl: graph.dsl, estimatedTokens: graph.estimatedTokens, skills, memories, safetyRules,
-      }, config, options.signal);
+      }, pipelineConfig, effectiveSignal);
+      const jev_ms = Date.now() - pipelineStart;
+      const total_ms = Date.now() - started;
+      const timing = { collect_ms, vector_ms, jev_ms, total_ms };
+
       if (decision && retrieval) {
         retrieval.stats.selected = decision.activatedMemoryGuards?.length ?? (decision.activatedMemoryGuard ? 1 : 0);
         decision.memoryRetrieval = retrieval.stats;
       }
       if (!decision || decision.bypassed) {
-        this.writeTelemetry(userPrompt, { bypassed: true, bypass_reason: decision?.bypassReason ?? 'timeout_or_error', latency_ms: Date.now() - started, ...contextFields, memory_retrieval: retrieval?.stats,
-          request_usage: decision?.requestUsage, completed_input_tokens: decision?.requestUsage?.reduce((sum, request) => sum + request.inputTokens, 0) }, sessionMeta);
+        const bypassReason = (config.routingBudgetMs !== undefined && (budgetController?.signal.aborted || total_ms >= config.routingBudgetMs))
+          ? 'routing budget exceeded'
+          : (decision?.bypassReason ?? 'timeout_or_error');
+        this.writeTelemetry(userPrompt, {
+          bypassed: true, bypass_reason: bypassReason, latency_ms: total_ms,
+          timing, skill_candidates: decision?.skillCandidates ?? skillsCount, skill_scores: decision?.skillScores ?? [],
+          skills_skipped_loaded: skillsSkippedLoaded,
+          ...contextFields, memory_retrieval: retrieval?.stats,
+          request_usage: decision?.requestUsage, completed_input_tokens: decision?.requestUsage?.reduce((sum, request) => sum + request.inputTokens, 0),
+        }, sessionMeta);
         return null;
       }
-      decision.latencyMs = Date.now() - started; // include local catalog/graph collection
+      decision.latencyMs = total_ms; // include local catalog/graph collection
+      decision.timing = timing;
+      decision.skillCandidates = decision.skillCandidates ?? skillsCount;
+      decision.decisionTs = started;
       this.lastDecision = decision;
-      this.logDecisionToFile(userPrompt, decision, sessionMeta, contextFields);
+      this.logDecisionToFile(userPrompt, decision, sessionMeta, { ...contextFields, skills_skipped_loaded: skillsSkippedLoaded });
       return decision;
     } catch (error) {
-      this.writeTelemetry(userPrompt, { bypassed: true, bypass_reason: error instanceof Error ? error.message : 'error', ...contextFields }, sessionMeta);
+      const elapsedError = Date.now() - started;
+      this.writeTelemetry(userPrompt, {
+        bypassed: true, bypass_reason: error instanceof Error ? error.message : 'error', latency_ms: elapsedError,
+        timing: { collect_ms: 0, vector_ms: 0, jev_ms: 0, total_ms: elapsedError },
+        skill_candidates: skillsCount, skill_scores: [], skills_skipped_loaded: skillsSkippedLoaded,
+        ...contextFields,
+      }, sessionMeta);
       return null;
+    } finally {
+      if (budgetTimer) clearTimeout(budgetTimer);
     }
   }
 
@@ -227,12 +313,18 @@ export class JevNavigator {
   public logDecisionToFile(userPrompt: string, decision: DispatchDecision, sessionMeta?: SessionMeta, extra: Record<string, unknown> = {}): void {
     if (decision.bypassed) {
       this.writeTelemetry(userPrompt, { bypassed: true, bypass_reason: decision.bypassReason, ...extra,
+        timing: decision.timing, skill_candidates: decision.skillCandidates, skill_scores: decision.skillScores ?? [],
+        skills_skipped_loaded: (extra.skills_skipped_loaded as number) ?? 0,
         request_usage: decision.requestUsage, completed_input_tokens: decision.requestUsage?.reduce((sum, request) => sum + request.inputTokens, 0) }, sessionMeta);
       return;
     }
     const guards = decision.activatedMemoryGuards ?? (decision.activatedMemoryGuard ? [decision.activatedMemoryGuard] : []);
     this.writeTelemetry(userPrompt, {
       latency_ms: decision.latencyMs, input_tokens: decision.inputTokens, ...extra,
+      timing: decision.timing,
+      skill_candidates: decision.skillCandidates,
+      skill_scores: decision.skillScores ?? [],
+      skills_skipped_loaded: (extra.skills_skipped_loaded as number) ?? 0,
       pipeline_mode: decision.pipelineMode, token_breakdown: decision.tokenBreakdown,
       request_usage: decision.requestUsage, estimated_capacity: decision.estimatedCapacity,
       memory_retrieval: decision.memoryRetrieval,
@@ -249,6 +341,29 @@ export class JevNavigator {
 
   public pruneSystemPrompt(systemPrompt: string, _activatedSkill?: string): string {
     return systemPrompt;
+  }
+
+  public recordOutcome(outcome: {
+    decisionTs: number;
+    sessionId?: string | null;
+    sessionFile?: string | null;
+    prompt: string;
+    recommendedSkills: string[];
+    readSkills: string[];
+    followed: string[];
+    unrecommendedReads: string[];
+  }): void {
+    this.writeTelemetry(outcome.prompt, {
+      type: 'outcome',
+      decision_ts: outcome.decisionTs,
+      session_id: outcome.sessionId ?? null,
+      session_file: outcome.sessionFile ?? null,
+      prompt: outcome.prompt,
+      recommended_skills: outcome.recommendedSkills,
+      read_skills: outcome.readSkills,
+      followed: outcome.followed,
+      unrecommended_reads: outcome.unrecommendedReads,
+    }, { sessionId: outcome.sessionId ?? undefined, sessionFile: outcome.sessionFile ?? undefined });
   }
 
   public async processUserPrompt(userPrompt: string, safetyRules: string[] = []): Promise<{ enrichedPrompt: string; decision: DispatchDecision | null }> {
