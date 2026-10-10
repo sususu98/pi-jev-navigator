@@ -61,7 +61,7 @@ node scripts/check-package.mjs
 * Fast routing is a product goal, not an unverified fixed ~450ms guarantee. Measure local collection plus API evaluation and injection when reporting end-to-end latency.
 
 ### 4. Fail-Open Timeout & Resilience
-* Default timeout of **1,500ms** with a hard ceiling of **3,000ms** enforced on all Jev API requests. User-configured `timeoutMs` up to 3,000ms is respected.
+* Default timeout of **1,500ms** with a hard ceiling of **5,000ms** enforced on all Jev API requests. User-configured `timeoutMs` up to 5,000ms is respected.
 * Any network jitter, API error, or timeout must fail open immediately in **0ms**, allowing the main agent to proceed without interruption while logging `bypassed: true`.
 
 ### 5. Security & Scope Boundaries

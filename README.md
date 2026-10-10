@@ -56,7 +56,7 @@ Every outgoing request, including each capacity batch, is checked against **both
 
 Cards, status and `/jev-eval` display **Unified versus Parallel** and per-track actual API input usage. Batched usage is explicitly labeled as an aggregate across requests. Telemetry stores estimated payload/track tokens separately from actual usage; each request has its own two-dimensional capacity window. `request_usage` records the versioned model, actual input/output tokens, latency, wire bytes, question count and both capacity estimates for each dispatched request, without copying candidate bodies or credentials.
 
-All batches and arbitration rounds share a default deadline of **1,500ms** with a hard ceiling of **3,000ms**, respecting configured `timeoutMs` budgets up to 3,000ms, and a global four-request concurrency limit. Headers **and the response body** are bounded, cancellation propagates and responses are limited to 4 MiB. Local graph/skill/memory collection happens before this deadline and still includes synchronous filesystem/Git work; successful decision latency includes that collection, but this is not an end-to-end latency guarantee.
+All batches and arbitration rounds share a default deadline of **1,500ms** with a hard ceiling of **5,000ms**, respecting configured `timeoutMs` budgets up to 5,000ms, and a global four-request concurrency limit. Headers **and the response body** are bounded, cancellation propagates and responses are limited to 4 MiB. Local graph/skill/memory collection happens before this deadline and still includes synchronous filesystem/Git work; successful decision latency includes that collection, but this is not an end-to-end latency guarantee.
 
 ### Graph implementations
 
@@ -137,7 +137,7 @@ Project-local secret-file auto-discovery is intentionally disabled. `/jev-config
   "vectorCandidateLimit": 40, // ranked vector ids offered to fusion (max 128)
 
   "executionMode": "auto", // auto | parallel | unified
-  "timeoutMs": 3000, // routing deadline budget (default 1500, max 3000)
+  "timeoutMs": 3000, // routing deadline budget (default 1500, max 5000)
   "memoryCandidateLimit": 64, // bounded local recall, hard ceiling 254
   "memoryCandidateTokens": 8000, // estimated serialized memory-question budget (8K)
   "maxInjectedSkills": 3, // independently applicable SOP tail output limit
@@ -211,5 +211,5 @@ For example, a documentation task may independently select `documentation-style`
 `link-checking`, each with its complete SOP path in the tail. Only metadata is sent for
 skills; the agent reads selected SOP bodies on demand. Memory evaluation and tails retain
 complete guidance. Every request is estimated separately against **56K total / 28K state + longest question safe budgets**, and all batches
-share the default **1500ms** deadline (configurable up to **3000ms**) and global worker limit. More questions increase payload and
+share the default **1500ms** deadline (configurable up to **5000ms**) and global worker limit. More questions increase payload and
 may require more batches; estimates are not a service-tokenizer guarantee.
