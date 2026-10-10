@@ -8,3 +8,4 @@ bin/
 secrets/
 *.tmp
 .tmp-test/
+tools/vector-index/eval/*.json

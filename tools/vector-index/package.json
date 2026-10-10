@@ -1,0 +1,14 @@
+{
+  "name": "jev-vector-index",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone prototype: embed Hermes memories and Pi session transcripts into a local LanceDB database",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@lancedb/lancedb": "0.39.0",
+    "apache-arrow": "18.1.0"
+  }
+}
