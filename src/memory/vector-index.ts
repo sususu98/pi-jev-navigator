@@ -1,6 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -29,6 +31,8 @@ export interface VectorIndexLike {
 }
 
 export const VECTOR_TABLE = 'hermes_memories_v1';
+export const DEFAULT_DIGUP_EXECUTABLE = '/Applications/DigUp.app/Contents/Helpers/digup';
+export const DIGUP_EMBEDDING_MODEL = 'google/embeddinggemma-2';
 const DOC_PREFIX = 'title: none | text: ';
 const QUERY_PREFIX = 'task: search result | query: ';
 const CHUNK_SIZE = 1500;
@@ -49,6 +53,28 @@ function expandHome(value: string, homeDir: string): string {
   return /^~[/\\]/.test(value) ? path.join(homeDir, value.slice(2)) : value;
 }
 
+/** Resolves a local `digup` helper executable path when `embeddingEndpoint` targets DigUp instead of HTTP(S). */
+export function resolveDigupExecutable(endpoint: string | undefined, homeDir = os.homedir()): string | undefined {
+  const trimmed = endpoint?.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return undefined;
+  if (trimmed === 'digup' || trimmed === 'digup://worker') return DEFAULT_DIGUP_EXECUTABLE;
+  if (trimmed.startsWith('digup://')) return expandHome(trimmed.slice('digup://'.length), homeDir);
+  if (trimmed.startsWith('file://')) {
+    try { return fileURLToPath(trimmed); } catch { return undefined; }
+  }
+  if (trimmed.startsWith('/') || trimmed.startsWith('~')) return expandHome(trimmed, homeDir);
+  return undefined;
+}
+
+/** Resolves the expected model id for the active endpoint (DigUp defaults to google/embeddinggemma-2). */
+export function resolveEmbeddingModel(config: JevNavigatorConfig, homeDir = os.homedir()): string {
+  const configured = config.embeddingModel?.trim();
+  if (resolveDigupExecutable(config.embeddingEndpoint, homeDir)) {
+    if (!configured || configured === DEFAULT_EMBEDDING_MODEL) return DIGUP_EMBEDDING_MODEL;
+  }
+  return configured || DEFAULT_EMBEDDING_MODEL;
+}
+
 /** EMBEDDING_API_KEY is honored only for the real home directory; test homes read the key file. */
 export function resolveEmbeddingKey(config: JevNavigatorConfig, homeDir = os.homedir()): string | undefined {
   if (homeDir === os.homedir()) {
@@ -60,6 +86,16 @@ export function resolveEmbeddingKey(config: JevNavigatorConfig, homeDir = os.hom
     const key = fs.readFileSync(file, 'utf8').trim();
     return key || undefined;
   } catch { return undefined; }
+}
+
+/** Whether vector recall is enabled and has a usable local DigUp binary or HTTP endpoint + API key. */
+export function isVectorRecallConfigured(config: JevNavigatorConfig, homeDir = os.homedir()): boolean {
+  if (config.enableVectorRecall === false) return false;
+  const endpoint = config.embeddingEndpoint?.trim();
+  if (!endpoint) return false;
+  const digupExe = resolveDigupExecutable(endpoint, homeDir);
+  if (digupExe) return fs.existsSync(digupExe);
+  return !!resolveEmbeddingKey(config, homeDir);
 }
 
 /** Fixed 1500-char windows with 200-char overlap; derived index only, Hermes stays canonical. */
@@ -78,28 +114,332 @@ const sqlQuote = (value: string) => `'${value.replace(/'/g, "''")}'`;
 
 interface EmbedResult { status: VectorStatus; vectors: Float32Array[] }
 
+function isValidNormalizedVector(vector: ArrayLike<number>, dims: number): boolean {
+  if (vector.length !== dims) return false;
+  let norm = 0;
+  for (let i = 0; i < dims; i++) {
+    const value = vector[i];
+    if (!Number.isFinite(value)) return false;
+    norm += value * value;
+  }
+  norm = Math.sqrt(norm);
+  return norm >= 0.98 && norm <= 1.02;
+}
+
+interface DigupReply {
+  id?: number;
+  ok?: boolean;
+  ready?: boolean;
+  error?: string;
+  dim?: number;
+  count?: number;
+  vectors?: string;
+  errors?: Array<string | null>;
+  info?: { model?: string; dim?: number };
+}
+
+/**
+ * Persistent `digup worker --text-only` JSON-lines client.
+ * Serializes stdin/stdout requests, unrefs idle handles so one-shot scripts exit cleanly,
+ * and relies on DigUp's built-in ParentWatch to reap the worker when the parent exits.
+ */
+class DigupWorkerClient {
+  private proc?: ChildProcessByStdio<Writable, Readable, null>;
+  private buffer = '';
+  private nextId = 1;
+  private readyInfo?: { model: string; dim: number };
+  private startingPromise?: Promise<boolean>;
+  private lineWaiter?: { resolve: (reply: DigupReply) => void; reject: (err: Error) => void };
+  private queue: Promise<unknown> = Promise.resolve();
+  private activeCount = 0;
+
+  constructor(private readonly executable: string) {}
+
+  private setRef(ref: boolean): void {
+    if (!this.proc) return;
+    if (ref) {
+      this.proc.ref();
+      (this.proc.stdin as any)?.ref?.();
+      (this.proc.stdout as any)?.ref?.();
+    } else {
+      this.proc.unref();
+      (this.proc.stdin as any)?.unref?.();
+      (this.proc.stdout as any)?.unref?.();
+    }
+  }
+
+  private resetProcess(reason = 'worker exited'): void {
+    const proc = this.proc;
+    this.proc = undefined;
+    this.readyInfo = undefined;
+    this.startingPromise = undefined;
+    this.buffer = '';
+    if (proc) {
+      try { proc.kill(); } catch { /* already dead */ }
+    }
+    if (this.lineWaiter) {
+      const waiter = this.lineWaiter;
+      this.lineWaiter = undefined;
+      waiter.reject(new Error(reason));
+    }
+  }
+
+  private readNextLine(hardTimeoutMs: number): Promise<DigupReply> {
+    return new Promise<DigupReply>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.lineWaiter?.resolve === wrappedResolve) {
+          this.lineWaiter = undefined;
+          this.resetProcess('worker hard timeout');
+          reject(new Error('worker hard timeout'));
+        }
+      }, hardTimeoutMs);
+      (timer as any)?.unref?.();
+
+      const wrappedResolve = (reply: DigupReply) => {
+        clearTimeout(timer);
+        resolve(reply);
+      };
+      const wrappedReject = (err: Error) => {
+        clearTimeout(timer);
+        reject(err);
+      };
+      this.lineWaiter = { resolve: wrappedResolve, reject: wrappedReject };
+      this.drainBuffer();
+    });
+  }
+
+  private drainBuffer(): void {
+    while (this.lineWaiter) {
+      const newlineIdx = this.buffer.indexOf('\n');
+      if (newlineIdx === -1) break;
+      const line = this.buffer.slice(0, newlineIdx).trim();
+      this.buffer = this.buffer.slice(newlineIdx + 1);
+      if (!line) continue;
+      const waiter = this.lineWaiter;
+      this.lineWaiter = undefined;
+      try {
+        waiter.resolve(JSON.parse(line) as DigupReply);
+      } catch (err) {
+        waiter.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  }
+
+  private ensureStarted(): Promise<boolean> {
+    if (this.proc && this.readyInfo) return Promise.resolve(true);
+    if (this.startingPromise) return this.startingPromise;
+
+    this.startingPromise = (async () => {
+      try {
+        if (!fs.existsSync(this.executable)) return false;
+        const proc = spawn(this.executable, ['worker', '--text-only'], {
+          stdio: ['pipe', 'pipe', 'ignore'],
+        });
+        this.proc = proc;
+        this.buffer = '';
+        proc.stdout.setEncoding('utf8');
+        proc.stdout.on('data', (chunk: string) => {
+          this.buffer += chunk;
+          this.drainBuffer();
+        });
+        proc.on('error', () => this.resetProcess('worker spawn error'));
+        proc.on('exit', () => this.resetProcess('worker exited'));
+        proc.stdout.on('end', () => this.resetProcess('worker stdout closed'));
+
+        if (this.activeCount === 0) this.setRef(false);
+        const ready = await this.readNextLine(15_000);
+        if (!ready.ready || !ready.info?.model || typeof ready.info.dim !== 'number') {
+          this.resetProcess(ready.error ?? 'worker failed to initialize');
+          return false;
+        }
+        this.readyInfo = { model: ready.info.model, dim: ready.info.dim };
+        if (this.activeCount === 0) this.setRef(false);
+        return true;
+      } catch {
+        this.resetProcess('worker initialization failed');
+        return false;
+      } finally {
+        this.startingPromise = undefined;
+      }
+    })();
+
+    return this.startingPromise;
+  }
+
+  public async warmup(timeoutMs: number, signal?: AbortSignal): Promise<VectorStatus> {
+    const result = await this.withDeadline(this.ensureStarted(), timeoutMs, signal);
+    if (result.timedOut) return 'timeout';
+    return result.value ? 'ready' : 'error';
+  }
+
+  public async embed(
+    inputs: string[],
+    expectedModel: string,
+    expectedDims: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<EmbedResult> {
+    if (!inputs.length) return { status: 'ready', vectors: [] };
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const wire = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    if (wire.aborted) {
+      return { status: timeout.aborted ? 'timeout' : 'error', vectors: [] };
+    }
+
+    this.activeCount++;
+    this.setRef(true);
+    try {
+      const task = this.queue.then(async (): Promise<EmbedResult> => {
+        if (wire.aborted) {
+          return { status: timeout.aborted ? 'timeout' : 'error', vectors: [] };
+        }
+        const ok = await this.ensureStarted();
+        if (!ok || !this.proc || !this.readyInfo) return { status: 'error', vectors: [] };
+        if (this.readyInfo.model !== expectedModel) return { status: 'model_mismatch', vectors: [] };
+        if (this.readyInfo.dim !== expectedDims) return { status: 'error', vectors: [] };
+        if (wire.aborted) {
+          return { status: timeout.aborted ? 'timeout' : 'error', vectors: [] };
+        }
+
+        const id = this.nextId++;
+        const payload = JSON.stringify({ id, op: 'text', inputs }) + '\n';
+        try {
+          this.proc.stdin.write(payload);
+        } catch {
+          this.resetProcess('worker stdin write failed');
+          return { status: 'error', vectors: [] };
+        }
+
+        let reply: DigupReply;
+        try {
+          reply = await this.readNextLine(Math.max(timeoutMs * 4, 15_000));
+        } catch {
+          return { status: timeout.aborted ? 'timeout' : 'error', vectors: [] };
+        }
+
+        if (reply.id !== id || !reply.ok || typeof reply.vectors !== 'string') {
+          if (reply.id !== id) this.resetProcess('worker reply out of order');
+          return { status: 'error', vectors: [] };
+        }
+        const dim = reply.dim ?? this.readyInfo.dim;
+        if (dim !== expectedDims || (reply.count !== undefined && reply.count !== inputs.length)) {
+          return { status: 'error', vectors: [] };
+        }
+        if (Array.isArray(reply.errors) && reply.errors.some(err => err !== null && err !== undefined)) {
+          return { status: 'error', vectors: [] };
+        }
+
+        const raw = Buffer.from(reply.vectors, 'base64');
+        if (raw.byteLength !== inputs.length * expectedDims * 4) {
+          return { status: 'error', vectors: [] };
+        }
+        // Copy into a 4-byte aligned ArrayBuffer before viewing as Float32Array.
+        const aligned = new Uint8Array(raw.byteLength);
+        aligned.set(raw);
+        const allFloats = new Float32Array(aligned.buffer);
+        const vectors: Float32Array[] = new Array(inputs.length);
+        for (let i = 0; i < inputs.length; i++) {
+          const slice = allFloats.subarray(i * expectedDims, (i + 1) * expectedDims);
+          if (!isValidNormalizedVector(slice, expectedDims)) return { status: 'error', vectors: [] };
+          vectors[i] = new Float32Array(slice);
+        }
+        return { status: 'ready', vectors };
+      });
+
+      // Keep queue chain alive regardless of errors
+      this.queue = task.then(() => undefined, () => undefined);
+
+      const raced = await this.withDeadline(task, timeoutMs, signal, timeout, wire);
+      if (raced.timedOut) {
+        return { status: timeout.aborted ? 'timeout' : 'error', vectors: [] };
+      }
+      return raced.value;
+    } finally {
+      this.activeCount = Math.max(0, this.activeCount - 1);
+      if (this.activeCount === 0) this.setRef(false);
+    }
+  }
+
+  private withDeadline<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    existingTimeout?: AbortSignal,
+    existingWire?: AbortSignal,
+  ): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+    const timeout = existingTimeout ?? AbortSignal.timeout(timeoutMs);
+    const wire = existingWire ?? (signal ? AbortSignal.any([signal, timeout]) : timeout);
+    if (wire.aborted) return Promise.resolve({ timedOut: true });
+    return new Promise((resolve) => {
+      const onAbort = () => resolve({ timedOut: true });
+      wire.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          wire.removeEventListener('abort', onAbort);
+          resolve({ timedOut: false, value });
+        },
+        () => {
+          wire.removeEventListener('abort', onAbort);
+          resolve({ timedOut: true });
+        },
+      );
+    });
+  }
+
+  public close(): void {
+    if (this.proc && !this.proc.killed) {
+      try { this.proc.stdin.write(JSON.stringify({ id: 0, op: 'quit' }) + '\n'); } catch { /* ignore */ }
+    }
+    this.resetProcess('closed');
+  }
+}
+
+const digupWorkers = new Map<string, DigupWorkerClient>();
+
+function getDigupWorker(executable: string): DigupWorkerClient {
+  let client = digupWorkers.get(executable);
+  if (!client) {
+    client = new DigupWorkerClient(executable);
+    digupWorkers.set(executable, client);
+  }
+  return client;
+}
+
+/** Stops any cached `digup worker` child processes (useful in tests or shutdown). */
+export function closeAllDigupWorkers(): void {
+  for (const worker of digupWorkers.values()) worker.close();
+  digupWorkers.clear();
+}
+
 async function embedTexts(
   texts: string[],
   transport: typeof fetch,
   config: JevNavigatorConfig,
-  apiKey: string,
+  apiKey: string | undefined,
   secrets: string[],
   timeoutMs: number,
+  homeDir: string,
   signal?: AbortSignal,
 ): Promise<EmbedResult> {
-  const model = config.embeddingModel ?? DEFAULT_EMBEDDING_MODEL;
+  const model = resolveEmbeddingModel(config, homeDir);
   const dims = config.embeddingDims ?? DEFAULT_EMBEDDING_DIMS;
+  // Redaction happens before any text leaves the caller.
+  const input = texts.map(text =>
+    redactSensitive(redactSecretPatterns(text), secrets) as string);
+
+  const digupExe = resolveDigupExecutable(config.embeddingEndpoint, homeDir);
+  if (digupExe) {
+    return getDigupWorker(digupExe).embed(input, model, dims, timeoutMs, signal);
+  }
+
   const timeout = AbortSignal.timeout(timeoutMs);
   const wire = signal ? AbortSignal.any([signal, timeout]) : timeout;
   try {
-    // Redaction happens before any text leaves the machine.
-    const input = texts.map(text =>
-      redactSensitive(redactSecretPatterns(text), secrets) as string);
     const response = await transport(config.embeddingEndpoint!.trim(), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
+        'Authorization': `Bearer ${apiKey ?? ''}`,
         'User-Agent': USER_AGENT,
       },
       body: JSON.stringify({ model, input }),
@@ -114,14 +454,7 @@ async function embedTexts(
     const vectors: Float32Array[] = new Array(json.data.length);
     for (const item of json.data) {
       const vector = item?.embedding;
-      if (!Array.isArray(vector) || vector.length !== dims) return { status: 'error', vectors: [] };
-      let norm = 0;
-      for (const value of vector) {
-        if (!Number.isFinite(value)) return { status: 'error', vectors: [] };
-        norm += value * value;
-      }
-      norm = Math.sqrt(norm);
-      if (norm < 0.98 || norm > 1.02) return { status: 'error', vectors: [] };
+      if (!Array.isArray(vector) || !isValidNormalizedVector(vector, dims)) return { status: 'error', vectors: [] };
       vectors[item.index] = Float32Array.from(vector);
     }
     if (vectors.some(vector => vector === undefined)) return { status: 'error', vectors: [] };
@@ -173,10 +506,6 @@ export class HermesVectorIndex implements VectorIndexLike {
     return this.deps;
   }
 
-  private static available(config: JevNavigatorConfig, key: string | undefined): boolean {
-    return config.enableVectorRecall !== false && !!config.embeddingEndpoint?.trim() && !!key;
-  }
-
   private dbDir(projectRoot: string): { dir: string; project: string | null; memoryDir: string } {
     const scope = resolveHermesScope(projectRoot, this.homeDir);
     return {
@@ -195,16 +524,16 @@ export class HermesVectorIndex implements VectorIndexLike {
     const start = performance.now();
     const done = (status: VectorStatus, ids: string[] = []): VectorSearchResult =>
       ({ status, ids, latencyMs: Math.round(performance.now() - start) });
+    if (!isVectorRecallConfigured(config, this.homeDir)) return done('disabled');
     const apiKey = resolveEmbeddingKey(config, this.homeDir);
-    if (!HermesVectorIndex.available(config, apiKey)) return done('disabled');
     const deps = await this.loadDeps();
     if (!deps) return done('unavailable');
     const { dir, project } = this.dbDir(projectRoot);
     if (!fs.existsSync(dir)) return done('unavailable');
     // Query embedding runs concurrently with opening (or reusing) the table.
-    const embeddedPromise = embedTexts([QUERY_PREFIX + queryText], this.transport, config, apiKey!,
+    const embeddedPromise = embedTexts([QUERY_PREFIX + queryText], this.transport, config, apiKey,
       options.secrets ?? [], Math.min(config.embeddingTimeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS, 3000),
-      options.signal);
+      this.homeDir, options.signal);
     const tablePromise = this.openTableHandle(deps, dir).catch((): undefined => undefined);
     const [table, embedded] = await Promise.all([tablePromise, embeddedPromise]);
     if (!table) return done('unavailable');
@@ -261,8 +590,8 @@ export class HermesVectorIndex implements VectorIndexLike {
       this.lastSync = result;
       return result;
     };
+    if (!isVectorRecallConfigured(config, this.homeDir)) return record('disabled');
     const apiKey = resolveEmbeddingKey(config, this.homeDir);
-    if (!HermesVectorIndex.available(config, apiKey)) return record('disabled');
     const deps = await this.loadDeps();
     if (!deps) return record('unavailable');
     const { dir, memoryDir } = this.dbDir(projectRoot);
@@ -296,7 +625,7 @@ export class HermesVectorIndex implements VectorIndexLike {
         } catch { return record('unavailable'); }
         finally { try { db?.close(); } catch { /* best effort */ } }
       }
-      const model = config.embeddingModel ?? DEFAULT_EMBEDDING_MODEL;
+      const model = resolveEmbeddingModel(config, this.homeDir);
       const dims = config.embeddingDims ?? DEFAULT_EMBEDDING_DIMS;
       const db = await deps.lancedb.connect(dir);
       const schema = new deps.arrow.Schema([
@@ -354,13 +683,19 @@ export class HermesVectorIndex implements VectorIndexLike {
       const secrets = options.secrets ?? [];
       const embedded: Array<Record<string, unknown>> = [];
       let failed: VectorStatus | undefined;
+      const digupExe = resolveDigupExecutable(config.embeddingEndpoint, this.homeDir);
+      if (!missing.length && digupExe) {
+        const warmStatus = await getDigupWorker(digupExe).warmup(SYNC_BATCH_TIMEOUT_MS, options.signal);
+        if (warmStatus !== 'ready') failed = warmStatus;
+      }
       let cursor = 0;
       const embeddedAt = new Date().toISOString();
+      const workerCount = digupExe ? 1 : EMBED_CONCURRENCY;
       const worker = async () => {
         while (cursor < missing.length && !failed && !options.signal?.aborted) {
           const batch = missing.slice(cursor, cursor += EMBED_BATCH);
           const result = await embedTexts(batch.map(spec => DOC_PREFIX + spec.text),
-            this.transport, config, apiKey!, secrets, SYNC_BATCH_TIMEOUT_MS, options.signal);
+            this.transport, config, apiKey, secrets, SYNC_BATCH_TIMEOUT_MS, this.homeDir, options.signal);
           if (result.status !== 'ready') { failed = result.status; return; }
           for (const [index, spec] of batch.entries()) {
             embedded.push({
@@ -371,7 +706,7 @@ export class HermesVectorIndex implements VectorIndexLike {
           }
         }
       };
-      await Promise.all(Array.from({ length: EMBED_CONCURRENCY }, () => worker()));
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
       let added = 0;
       if (embedded.length) {

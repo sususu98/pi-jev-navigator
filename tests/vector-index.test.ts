@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { JevNavigator } from '../src/index.ts';
-import { HermesVectorIndex, type VectorIndexLike } from '../src/memory/vector-index.ts';
+import { closeAllDigupWorkers, HermesVectorIndex, type VectorIndexLike } from '../src/memory/vector-index.ts';
 import type { JevNavigatorConfig } from '../src/types.ts';
 import { makeHermesDatabase } from './memory-support.ts';
 import { put, responseFor } from './support.ts';
@@ -16,7 +16,10 @@ beforeEach(() => {
   fs.mkdirSync(home); fs.mkdirSync(root);
   put(path.join(home, '.pi/agent/secrets/embedding.key'), 'TEST_EMBED_KEY');
 });
-afterEach(() => fs.rmSync(base, { recursive: true, force: true }));
+afterEach(() => {
+  closeAllDigupWorkers();
+  fs.rmSync(base, { recursive: true, force: true });
+});
 
 const config = (extra: JevNavigatorConfig = {}): JevNavigatorConfig => ({
   embeddingEndpoint: 'http://embed.invalid/v1/embeddings', ...extra,
@@ -274,3 +277,103 @@ describe('evaluatePrompt vector fail-open', () => {
     expect(syncs).toBe(1); // no endpoint -> never calls through
   });
 });
+
+describe('digup worker --text-only local embedding integration', () => {
+  const makeFakeDigupBinary = (options: {
+    model?: string;
+    dim?: number;
+    delayMs?: number;
+    recordFile?: string;
+  } = {}): string => {
+    const scriptPath = path.join(base, `fake-digup-${Math.random().toString(36).slice(2)}.mjs`);
+    const model = options.model ?? 'google/embeddinggemma-2';
+    const dim = options.dim ?? 768;
+    const delayMs = options.delayMs ?? 0;
+    const recordFile = options.recordFile ?? '';
+    const script = `#!/usr/bin/env bun
+import * as fs from 'node:fs';
+import * as readline from 'node:readline';
+
+const args = process.argv.slice(2);
+if (args[0] !== 'worker' || !args.includes('--text-only')) {
+  process.stdout.write(JSON.stringify({ ready: false, error: 'unexpected args: ' + args.join(' ') }) + '\\n');
+  process.exit(1);
+}
+const model = ${JSON.stringify(model)};
+const dim = ${JSON.stringify(dim)};
+const delayMs = ${JSON.stringify(delayMs)};
+const recordFile = ${JSON.stringify(recordFile)};
+
+process.stdout.write(JSON.stringify({
+  ready: true,
+  info: { model, revision: 'bfcd298', runtime: 'llama.cpp-vectors1', dtype: 'text-q8_0+mmproj-q8_0', dim, text_only: true, load_seconds: 0.01 },
+}) + '\\n');
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const req = JSON.parse(line);
+  if (req.op === 'quit') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + '\\n');
+    process.exit(0);
+  }
+  if (recordFile) {
+    fs.appendFileSync(recordFile, JSON.stringify(req.inputs) + '\\n');
+  }
+  if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
+  const count = (req.inputs ?? []).length;
+  const floats = new Float32Array(count * dim);
+  for (let i = 0; i < count; i++) floats[i * dim] = 1.0;
+  const vectors = Buffer.from(floats.buffer).toString('base64');
+  process.stdout.write(JSON.stringify({
+    id: req.id, ok: true, dim, count, vectors, errors: Array.from({ length: count }, () => null),
+  }) + '\\n');
+}
+`;
+    fs.writeFileSync(scriptPath, script, { mode: 0o755 });
+    return scriptPath;
+  };
+
+  it('syncs and searches via persistent digup worker without needing an API key file', async () => {
+    fs.rmSync(path.join(home, '.pi/agent/secrets/embedding.key'), { force: true });
+    const recordFile = path.join(base, 'digup-inputs.jsonl');
+    const digupBin = makeFakeDigupBinary({ recordFile });
+    const secret = 'sk-digupsecret123456789';
+    makeHermesDatabase(home, [
+      { content: `Orchid capsule rule with ${secret}`, project: 'repo' },
+      { content: 'Foreign project rule', project: 'other' },
+    ]);
+
+    const index = new HermesVectorIndex(home);
+    const digupConfig: JevNavigatorConfig = { embeddingEndpoint: digupBin };
+
+    const syncRes = await index.sync(root, digupConfig);
+    expect(syncRes.status).toBe('ready');
+    expect(syncRes.added).toBe(2);
+
+    const searchRes = await index.search(`Orchid query ${secret}`, root, digupConfig);
+    expect(searchRes.status).toBe('ready');
+    expect(searchRes.ids).toEqual(['hermes_1']);
+
+    const recorded = fs.readFileSync(recordFile, 'utf8');
+    expect(recorded).not.toContain(secret);
+    expect(recorded).toContain('[REDACTED]');
+  });
+
+  it('detects model mismatch and respects per-request timeout on digup worker', async () => {
+    fs.rmSync(path.join(home, '.pi/agent/secrets/embedding.key'), { force: true });
+    makeHermesDatabase(home, [{ content: 'Orchid capsule rule', project: 'repo' }]);
+    const validBin = makeFakeDigupBinary();
+    const index = new HermesVectorIndex(home);
+    expect((await index.sync(root, { embeddingEndpoint: validBin })).status).toBe('ready');
+
+    const wrongModelBin = makeFakeDigupBinary({ model: 'unexpected/model-v1' });
+    const mismatch = await index.search('Orchid', root, { embeddingEndpoint: wrongModelBin });
+    expect(mismatch.status).toBe('model_mismatch');
+
+    const slowBin = makeFakeDigupBinary({ delayMs: 250 });
+    const timedOut = await index.search('Orchid', root, { embeddingEndpoint: slowBin, embeddingTimeoutMs: 40 });
+    expect(timedOut.status).toBe('timeout');
+  });
+});
+

@@ -6,7 +6,7 @@ import { CodeGraphExtractor, isSystemRootOrHome } from './graph/codegraph.js';
 import { GitNexusAdapter } from './graph/gitnexus-adapter.js';
 import { SkillCollector } from './skills/collector.js';
 import { HermesMemoryRetriever } from './memory/hermes-retriever.js';
-import { HermesVectorIndex, resolveEmbeddingKey, type VectorIndexLike, type VectorSearchResult } from './memory/vector-index.js';
+import { HermesVectorIndex, isVectorRecallConfigured, resolveEmbeddingKey, type VectorIndexLike, type VectorSearchResult } from './memory/vector-index.js';
 import { boundTaskContext, collectTaskContext, contextualRoutingTask, taskContextStats, type TaskContextMessage, type TaskContextStats } from './memory/task-context.js';
 import { TTLStore } from './cache/ttl-store.js';
 import { JevClient } from './jev/client.js';
@@ -83,8 +83,7 @@ export class JevNavigator {
     void (async () => {
       try {
         const config = this.configStore.get();
-        if (config.enableMemories === false || config.enableVectorRecall === false) return;
-        if (!config.embeddingEndpoint?.trim() || !resolveEmbeddingKey(config, this.homeDir)) return;
+        if (config.enableMemories === false || !isVectorRecallConfigured(config, this.homeDir)) return;
         await this.vectorIndex.sync(this.projectRoot, config, { secrets: this.knownSecrets(config) });
       } catch { /* background index maintenance must never break a session */ }
     })();
@@ -163,8 +162,7 @@ export class JevNavigator {
       // Vector recall runs concurrently with catalog/graph collection; it never
       // blocks lexical retrieval and fails open to a lexical-only candidate list.
       let vectorPromise: Promise<VectorSearchResult> | undefined;
-      if (config.enableMemories !== false && config.enableVectorRecall !== false
-        && config.embeddingEndpoint?.trim()) {
+      if (config.enableMemories !== false && isVectorRecallConfigured(config, this.homeDir)) {
         const earlier = recentContext.filter(message => message.role === 'user' && !message.anchor);
         const vectorQuery = safePrompt.trim().length < 20 && earlier.length
           ? `${earlier[earlier.length - 1].text} / ${safePrompt}` : safePrompt;
@@ -388,8 +386,7 @@ export class JevNavigator {
         (this.getConfig().enableMemories !== false ? this.memoryRetriever.retrieve('', this.projectRoot).stats.eligible : 0),
       memoryRetrieval: this.lastMemoryRetrieval,
       vectorStatus: {
-        enabled: config.enableMemories !== false && config.enableVectorRecall !== false
-          && !!config.embeddingEndpoint?.trim() && !!resolveEmbeddingKey(config, this.homeDir),
+        enabled: config.enableMemories !== false && isVectorRecallConfigured(config, this.homeDir),
         chunks: this.vectorIndex.chunkCount(),
         lastSync: this.vectorIndex.lastSyncResult(),
       },

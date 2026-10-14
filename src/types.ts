@@ -200,11 +200,11 @@ export interface JevNavigatorConfig {
   memoryCandidateTokens?: number;
   /** Whether Hermes recall may use the LanceDB vector index (default true; needs embeddingEndpoint). */
   enableVectorRecall?: boolean;
-  /** OpenAI-compatible embeddings endpoint; global config only. Unset disables vector recall. */
+  /** OpenAI-compatible embeddings URL or local DigUp helper ('digup' or path to digup binary); global config only. */
   embeddingEndpoint?: string;
-  /** Path to the embedding API key file; global config only (default '~/.pi/agent/secrets/embedding.key'). */
+  /** Path to the embedding API key file for HTTP endpoints; global config only (default '~/.pi/agent/secrets/embedding.key'). */
   embeddingKeyFile?: string;
-  /** Embedding model that must be returned verbatim by the endpoint (default 'unsloth/embeddinggemma-2-GGUF'). */
+  /** Embedding model that must be returned verbatim by the endpoint (default 'unsloth/embeddinggemma-2-GGUF' for HTTP, 'google/embeddinggemma-2' for DigUp). */
   embeddingModel?: string;
   /** Expected embedding vector dimensions (default 768). */
   embeddingDims?: number;
