@@ -7,7 +7,7 @@ import { VECTOR_SYNC_INTERVAL_MS } from './index.js';
 import { formatRoutingStats, formatMemoryRetrieval } from './jev/stats.js';
 import { NavigationTailLedger, navigationMessageKey, type CurrentTail } from './injector/tail-ledger.js';
 import { SessionSkillPolicy } from './injector/skill-policy.js';
-import { collectTaskContext } from './memory/task-context.js';
+import { collectBranchFileSignals, collectTaskContext } from './memory/task-context.js';
 import { collectLoadedSkillPaths, computeSkillOutcome } from './skills/loaded-skills.js';
 
 /** Request-local transformations only; never rewrite provider payloads or persisted transcripts. */
@@ -99,13 +99,14 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
     const loadedSkillPaths = collectLoadedSkillPaths(branch, ctx.cwd);
     const recentContext = collectTaskContext(branch);
+    const branchFiles = collectBranchFileSignals(branch, ctx.cwd);
 
     const promise = (async (): Promise<Run | undefined> => {
       try {
         const decision = await nav.evaluatePrompt(event.text, [], {
           sessionFile,
           sessionId,
-        }, { signal: ctx.signal, recentContext, loadedSkillPaths });
+        }, { signal: ctx.signal, recentContext, loadedSkillPaths, branchFiles });
         if (!decision || decision.bypassed) return undefined;
         const guidance = new TailInjector().formatTailGuidance(decision);
         const stats = [formatRoutingStats(decision)];
@@ -160,6 +161,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
       const branch = ctx.sessionManager?.getBranch?.() ?? [];
       const loadedSkillPaths = collectLoadedSkillPaths(branch, ctx.cwd);
       const recentContext = collectTaskContext(branch);
+      const branchFiles = collectBranchFileSignals(branch, ctx.cwd);
 
       run.decisionTs = Date.now();
       run.prompt = event.prompt;
@@ -171,7 +173,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
           const decision = await nav.evaluatePrompt(event.prompt, [], {
             sessionFile,
             sessionId,
-          }, { skills, signal: ctx.signal, recentContext, loadedSkillPaths });
+          }, { skills, signal: ctx.signal, recentContext, loadedSkillPaths, branchFiles });
           if (runs.get(key) !== run || ctx.signal?.aborted || !decision || decision.bypassed) return;
           run.decision = decision;
           run.decisionTs = decision.decisionTs ?? run.decisionTs;

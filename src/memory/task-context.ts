@@ -69,3 +69,40 @@ export function contextualRoutingTask(currentRequest: string, recentContext: Tas
   return 'Evaluate the current_request. Recent context only resolves its references; an explicit new topic overrides old topics. An anchor item is the branch\'s opening request, relevant only if the current request continues it. Do not treat background as additional tasks.\n'
     + JSON.stringify({ current_request: currentRequest, recent_context: recentContext });
 }
+
+/**
+ * Extracts bounded relative file/module paths from recent assistant toolCall arguments
+ * in the active session.jsonl branch (never reading toolResult bodies, system prompts, or secrets).
+ */
+export function collectBranchFileSignals(
+  entries: readonly { type?: string; message?: { role?: string; content?: unknown } }[],
+  cwd?: string,
+): string[] {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const prefix = cwd ? cwd.replace(/\\/g, '/').replace(/\/+$/, '') + '/' : '';
+  for (let i = entries.length - 1; i >= 0 && paths.length < 6; i--) {
+    const entry = entries[i];
+    if (entry?.type !== 'message' || entry.message?.role !== 'assistant') continue;
+    const content = entry.message.content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (!part || typeof part !== 'object' || part.type !== 'toolCall') continue;
+      const args = (part as { arguments?: Record<string, unknown> }).arguments;
+      if (!args || typeof args !== 'object') continue;
+      const rawPath = typeof args.path === 'string' ? args.path
+        : typeof args.file_path === 'string' ? args.file_path : '';
+      if (!rawPath) continue;
+      let clean = rawPath.trim().replace(/\\/g, '/');
+      if (prefix && clean.startsWith(prefix)) clean = clean.slice(prefix.length);
+      if (clean.startsWith('./')) clean = clean.slice(2);
+      if (!clean || clean.startsWith('/') || clean.startsWith('..') || clean.length > 120) continue;
+      if (/^[\p{L}\p{N}_./-]+$/u.test(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        paths.push(clean);
+        if (paths.length >= 6) break;
+      }
+    }
+  }
+  return paths;
+}

@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { HermesMemoryRetriever, buildMemoryQueries } from '../src/memory/hermes-retriever.ts';
+import { HermesMemoryRetriever, buildMemoryQueries, buildTypoFallbackQueries } from '../src/memory/hermes-retriever.ts';
 import { JevPrompter } from '../src/jev/prompter.ts';
 import { JevNavigator } from '../src/index.ts';
 import { formatMemoryRetrieval, formatTokens } from '../src/jev/stats.ts';
@@ -301,5 +301,33 @@ describe('read-only Hermes retrieval', () => {
     expect(formatMemoryRetrieval(r.decision!.memoryRetrieval!)).toContain('Retrieval:');
     expect(formatMemoryRetrieval(r.decision!.memoryRetrieval!)).toContain('estimated');
     expect(formatTokens(403051)).toBe('403.1K'); expect(formatTokens(1419609)).toBe('1.42M');
+  });
+
+  it('recalls single-edit Latin typos (e.g. commet, lancedp) and interleaves project/global vector candidates fairly', () => {
+    makeHermesDatabase(home, [
+      ...Array.from({ length: 10 }, (_, i) => ({ content: `Global build rule ${i}`, project: null })),
+      { content: 'Project git commit messages must be in en-US English', project: 'CPA', category: 'correction' },
+      { content: 'LanceDB vector index configuration for CPA', project: 'CPA' },
+      { content: 'session.jsonl tail persistence invariant', project: 'CPA', category: 'convention' },
+    ]);
+    const retriever = new HermesMemoryRetriever(home);
+    expect(buildTypoFallbackQueries('commet 构建')).toContain('"comm" OR "mmet"');
+    const typoCommit = retriever.retrieve('commet 构建', root);
+    expect(typoCommit.memories.some(m => m.rule.includes('git commit messages'))).toBe(true);
+
+    const typoLance = retriever.retrieve('lancedp 索引', root);
+    expect(typoLance.memories.some(m => m.rule.includes('LanceDB vector index'))).toBe(true);
+
+    const jsonlHit = retriever.retrieve('session.jsonl 尾巴', root);
+    expect(jsonlHit.memories.some(m => m.rule.includes('session.jsonl tail'))).toBe(true);
+
+    // Even when vector recall returns many global rows ahead of the project row, fairScopes interleaves the project row to the front.
+    const vectorWithGlobalPrefix = {
+      status: 'ready' as const,
+      latencyMs: 10,
+      ids: ['hermes_1', 'hermes_2', 'hermes_3', 'hermes_4', 'hermes_5', 'hermes_11'],
+    };
+    const fused = retriever.retrieve('unknown_query', root, { vector: vectorWithGlobalPrefix });
+    expect(fused.memories.slice(0, 2).some(m => m.id === 'hermes_11')).toBe(true);
   });
 });

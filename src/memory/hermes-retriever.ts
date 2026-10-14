@@ -90,6 +90,34 @@ export function buildMemoryQueries(task: string, extraTerms: string[] = []): str
   return [...queries].slice(0, 32);
 }
 
+/**
+ * Mechanical prefix/suffix trigram fallback for single-edit Latin typos (e.g. "commet" -> "comm" | "mmet",
+ * "comit" -> "com" | "mit", "lancedp" -> "lanc" | "cedp") and dotted filenames (e.g. "session.jsonl").
+ * By the pigeonhole principle, one character edit in a >=5-char word leaves either its 3-4 char prefix
+ * or suffix intact. Used only when primary lexical queries find no matches in scope.
+ */
+export function buildTypoFallbackQueries(task: string): string[] {
+  const normalized = task.normalize('NFKC').slice(0, 4096);
+  const quote = (term: string) => `"${term.replace(/"/g, '""')}"`;
+  const atoms = spread([...new Set(normalized.match(/[\p{L}\p{N}_./-]+/gu) ?? [])]
+    .filter(term => [...term].length >= 4), 24);
+  const queries = new Set<string>();
+  for (const atom of atoms) {
+    const base = atom.split('/').filter(Boolean).at(-1) ?? atom;
+    if (base.includes('.') && base.length >= 5 && base.length <= 64) {
+      queries.add(quote(base));
+    }
+    const words = base.match(/[A-Za-z]{5,24}/g) ?? [];
+    for (const word of words) {
+      const k = word.length >= 6 ? 4 : 3;
+      const pre = word.slice(0, k);
+      const suf = word.slice(-k);
+      queries.add(pre === suf ? quote(pre) : `${quote(pre)} OR ${quote(suf)}`);
+    }
+  }
+  return [...queries].slice(0, 8);
+}
+
 export function memoryFromRow(row: Row): MemoryGuard {
   const category = categories.has(row.category ?? '') ? row.category as MemoryGuard['category']
     : row.target === 'user' ? 'preference' : row.target === 'failure' ? 'failure' : 'memory';
@@ -232,6 +260,14 @@ export class HermesMemoryRetriever {
         return true;
       };
       if (!recall(queries)) { stats.status = 'cancelled'; return { memories: [], stats }; }
+      const hasProjectHit = project === null || [...fusedRows.values()].some(row => row.project === project);
+      if (fusedRows.size === 0 || !hasProjectHit) {
+        const typoQueries = buildTypoFallbackQueries(task).filter(q => !querySet.has(q));
+        if (typoQueries.length && !recall(typoQueries)) {
+          stats.status = 'cancelled';
+          return { memories: [], stats };
+        }
+      }
       // Prefer lexical evidence per serialized byte under the fixed budget. Whole
       // long records remain eligible; they cannot monopolize recall just because
       // a consolidated entry mentions many unrelated identifiers.
@@ -302,10 +338,11 @@ export class HermesMemoryRetriever {
           }
         }
       }
+      const fairVectorRows = fairScopes(vectorRows);
       const ranked = vectorIds.length
         ? (() => {
           const scores = new Map<number, { row: Row; score: number }>();
-          for (const list of [lexical, vectorRows]) {
+          for (const list of [lexical, fairVectorRows]) {
             list.forEach((row, rank) => {
               const entry = scores.get(row.id) ?? { row, score: 0 };
               entry.score += 1 / (60 + rank + 1); // RRF k=60

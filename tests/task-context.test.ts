@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'bun:test';
-import {boundTaskContext,collectTaskContext,contextualRoutingTask,taskContextStats} from '../src/memory/task-context.ts';
+import {boundTaskContext,collectBranchFileSignals,collectTaskContext,contextualRoutingTask,taskContextStats} from '../src/memory/task-context.ts';
 
 describe('bounded branch-local routing context',()=>{
   it('ignores system, tools, thinking, custom tails and images',()=>{
@@ -50,5 +50,17 @@ describe('bounded branch-local routing context',()=>{
     expect(task).toContain('explicit new topic overrides');
     expect(task).toContain('Switch to documentation only');
     expect(contextualRoutingTask('standalone task',[])).toBe('standalone task');
+  });
+  it('extracts relative file signals from recent assistant toolCalls without reading toolResult secrets',()=>{
+    const entries=[
+      {type:'message',message:{role:'toolResult',content:'TOOL_SECRET_PATH=/etc/passwd'}},
+      {type:'message',message:{role:'assistant',content:[
+        {type:'toolCall',name:'edit',arguments:{path:'/Users/example/repo/src/memory/vector-index.ts'}},
+        {type:'toolCall',name:'read',arguments:{path:'./src/injector/tail-ledger.ts'}},
+        {type:'toolCall',name:'read',arguments:{path:'/etc/hosts'}},
+      ]}},
+    ];
+    const files=collectBranchFileSignals(entries,'/Users/example/repo');
+    expect(files).toEqual(['src/memory/vector-index.ts','src/injector/tail-ledger.ts']);
   });
 });

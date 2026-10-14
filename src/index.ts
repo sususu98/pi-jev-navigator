@@ -30,6 +30,7 @@ export interface EvaluationOptions {
   signal?: AbortSignal;
   recentContext?: TaskContextMessage[];
   loadedSkillPaths?: Set<string> | string[];
+  branchFiles?: string[];
 }
 
 export class JevNavigator {
@@ -155,6 +156,9 @@ export class JevNavigator {
       const secrets = this.knownSecrets(config);
       const recentContext = redactSensitive(boundTaskContext(options.recentContext), secrets) as TaskContextMessage[];
       const safePrompt = redactSensitive(userPrompt, secrets) as string;
+      const safeBranchFiles = Array.isArray(options.branchFiles)
+        ? (redactSensitive(options.branchFiles.slice(0, 6), secrets) as string[]).filter(Boolean)
+        : [];
       const routingTask = contextualRoutingTask(safePrompt, recentContext);
       contextFields = { task_context: taskContextStats(recentContext) };
 
@@ -164,8 +168,11 @@ export class JevNavigator {
       let vectorPromise: Promise<VectorSearchResult> | undefined;
       if (config.enableMemories !== false && isVectorRecallConfigured(config, this.homeDir)) {
         const earlier = recentContext.filter(message => message.role === 'user' && !message.anchor);
+        const fileHint = safeBranchFiles.length ? ` (${safeBranchFiles.slice(0, 3).join(', ')})` : '';
         const vectorQuery = safePrompt.trim().length < 20 && earlier.length
-          ? `${earlier[earlier.length - 1].text} / ${safePrompt}` : safePrompt;
+          ? `${earlier[earlier.length - 1].text}${fileHint} / ${safePrompt}`
+          : safePrompt.trim().length < 20 && fileHint
+            ? `${safePrompt}${fileHint}` : safePrompt;
         vectorPromise = this.vectorIndex.search(vectorQuery, this.projectRoot, config,
           { signal: effectiveSignal, secrets })
           .catch((): VectorSearchResult => ({ status: 'error', ids: [], latencyMs: 0 }));
@@ -203,8 +210,10 @@ export class JevNavigator {
           maxCandidates: config.memoryCandidateLimit,
           maxTokens: config.memoryCandidateTokens,
           signal: effectiveSignal,
-          contextText: recentContext.filter(message => message.role === 'user' && !message.anchor)
-            .map(message => message.text).join('\n'),
+          contextText: [
+            ...recentContext.filter(message => message.role === 'user' && !message.anchor).map(message => message.text),
+            ...safeBranchFiles,
+          ].join('\n'),
           vector: vectorResult,
         }) : undefined;
       this.lastMemoryRetrieval = retrieval?.stats;

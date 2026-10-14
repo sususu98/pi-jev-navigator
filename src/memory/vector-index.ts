@@ -541,13 +541,25 @@ export class HermesVectorIndex implements VectorIndexLike {
     if (options.signal?.aborted) return done('error');
     const limit = Math.min(config.vectorCandidateLimit ?? DEFAULT_VECTOR_LIMIT, 128);
     try {
-      const where = project ? `project IS NULL OR project = ${sqlQuote(project)}` : 'project IS NULL';
-      const rows = await table.query()
-        .nearestTo(Array.from(embedded.vectors[0]))
-        .where(where)
-        .limit(limit * 2)
-        .select(['id', 'hermes_id', '_distance'])
-        .toArray() as Array<{ hermes_id: number }>;
+      const vec = Array.from(embedded.vectors[0]);
+      let rows: Array<{ hermes_id: number }>;
+      if (project) {
+        const [projectRows, globalRows] = await Promise.all([
+          table.query().nearestTo(vec).where(`project = ${sqlQuote(project)}`).limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
+          table.query().nearestTo(vec).where('project IS NULL').limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
+        ]);
+        rows = Array.from(
+          { length: Math.max(projectRows.length, globalRows.length) },
+          (_, i) => [projectRows[i], globalRows[i]].filter((r): r is { hermes_id: number } => !!r),
+        ).flat();
+      } else {
+        rows = await table.query()
+          .nearestTo(vec)
+          .where('project IS NULL')
+          .limit(limit * 2)
+          .select(['id', 'hermes_id', '_distance'])
+          .toArray() as Array<{ hermes_id: number }>;
+      }
       const seen = new Set<number>();
       const ids: string[] = [];
       for (const row of rows) {
