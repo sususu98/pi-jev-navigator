@@ -57,19 +57,19 @@ export class JevNavigator {
     this.memoryRetriever = new HermesMemoryRetriever(homeDir);
     this.vectorIndex = vectorIndex ?? new HermesVectorIndex(homeDir, transport);
     this.ttlStore = new TTLStore(this.projectRoot, active.cacheTtlDays);
-    this.client = new JevClient(active.endpoint, active.model, active.apiKey, active.keyFilePath, homeDir, transport);
+    this.client = new JevClient(active.endpoint, active.model, active.apiKey, active.keyFilePath, homeDir, transport, active);
     this.pipeline = new JevDualPipeline(this.client, new JevPrompter());
   }
 
   private knownSecrets(config: JevNavigatorConfig): string[] {
-    return [...sensitiveValues(config), this.client.getApiKey() ?? '', resolveEmbeddingKey(config, this.homeDir) ?? ''];
+    return [...sensitiveValues(config), ...this.client.getHeaderSecrets(), this.client.getApiKey() ?? '', resolveEmbeddingKey(config, this.homeDir) ?? ''];
   }
 
   public getConfigStore(): JevConfigStore { return this.configStore; }
   public getConfig(): JevNavigatorConfig { return this.configStore.get(); }
   public getConfigForDisplay(): unknown {
     const config = this.getConfig();
-    return redactSensitive(config, [this.client.getApiKey() ?? '', resolveEmbeddingKey(config, this.homeDir) ?? '']);
+    return redactSensitive(config, this.knownSecrets(config));
   }
   public hasApiKey(): boolean { return !!this.client.getApiKey(); }
 

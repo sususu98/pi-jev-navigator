@@ -74,9 +74,9 @@ export class JevDualPipeline {
         requestSignal.throwIfAborted();
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw new Error('Jev routing deadline exceeded');
-        assertRequestCapacity(request, this.client.getModel());
+        assertRequestCapacity(request, this.client.getModel(), this.client.getCapacityLimits(config));
         const estimate = estimateRequestCapacity(request, this.client.getModel());
-        const result = await this.client.evaluate(request, remaining, requestSignal);
+        const result = await this.client.evaluate(request, remaining, requestSignal, this.client.getCapacityLimits(config));
         requestUsage.push({ ...estimate, model: result.response.model,
           track: request.state.codebase_trie_map ? 'overview' : 'catalog',
           inputTokens: result.response.usage.input_tokens, outputTokens: result.response.usage.output_tokens,
@@ -96,6 +96,7 @@ export class JevDualPipeline {
       const hasOverview = Object.keys(dirCriteriaMap).length > 0;
       if (!hasOverview) delete questions.q1_target_subsystem;
       const model = this.client.getModel();
+      const limits = this.client.getCapacityLimits(config);
       const unified: RoutingRequest = {
         state: { user_task: inputs.userPrompt, ...(hasOverview ? { codebase_trie_map: dsl } : {}),
           ...(skills.length ? { skill_policy: SKILL_EVALUATION_POLICY } : {}) }, questions,
@@ -104,7 +105,7 @@ export class JevDualPipeline {
       const hasCatalog = skills.length > 0 || memories.length > 0 || inputs.safetyRules.length > 0;
       const mode = config.executionMode ?? 'auto';
       const parallel = hasOverview && hasCatalog && (mode === 'parallel' ||
-        (mode === 'auto' && !fitsRequest(unified, model)));
+        (mode === 'auto' && !fitsRequest(unified, model, limits)));
       let overview: TrackResult | undefined;
       let catalog: TrackResult | undefined;
       let combined: TrackResult | undefined;
@@ -118,21 +119,21 @@ export class JevDualPipeline {
           state: { user_task: inputs.userPrompt, ...(skills.length ? { skill_policy: SKILL_EVALUATION_POLICY } : {}) },
           questions: Object.fromEntries(Object.entries(questions).filter(([id]) => id !== 'q1_target_subsystem' && id !== 'q4_complexity_risk')),
         };
-        const aBatches = partitionOverview(a, model);
-        const bBatches = partitionCatalog(b, model); // preflight both tracks before dispatching either
+        const aBatches = partitionOverview(a, model, limits);
+        const bBatches = partitionCatalog(b, model, limits); // preflight both tracks before dispatching either
         estimatedTrackTokens = { overview: estimateRequestTokens(a, model), catalog: estimateRequestTokens(b, model) };
         [overview, catalog] = await Promise.all([
           this.evaluateOverview(aBatches, dispatch), this.evaluateCatalog(bBatches, dispatch),
         ]);
-      } else if (fitsRequest(unified, model)) {
+      } else if (fitsRequest(unified, model, limits)) {
         combined = await dispatch(unified);
         estimatedTrackTokens = { unified: estimatedPayloadTokens };
       } else {
         if (hasOverview && hasCatalog) throw new Error('Forced Unified request exceeds capacity; use auto or parallel');
         estimatedTrackTokens = { unified: estimatedPayloadTokens };
         combined = hasOverview
-          ? await this.evaluateOverview(partitionOverview(unified, model), dispatch)
-          : await this.evaluateCatalog(partitionCatalog(unified, model), dispatch);
+          ? await this.evaluateOverview(partitionOverview(unified, model, limits), dispatch)
+          : await this.evaluateCatalog(partitionCatalog(unified, model, limits), dispatch);
       }
       const tokens = combined?.tokens ?? overview!.tokens + catalog!.tokens;
       const decision = this.prompter.parseAnswers(

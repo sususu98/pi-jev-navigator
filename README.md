@@ -119,10 +119,16 @@ Project-local secret-file auto-discovery is intentionally disabled. `/jev-config
 
 ```jsonc
 {
-  // Endpoint and credentials are global-only, never trusted from a project.
-  "endpoint": "https://api.typesafe.ai/v1/systemone",
-  "model": "jev-latest",
+  // Connection settings and headers are global-only, never trusted from a project.
+  "baseUrl": "https://api.typesafe.ai/v1", // appends /systemone
+  // "endpoint": "https://api.typesafe.ai/v1/systemone", // full URL; takes precedence over baseUrl in the same layer
+  "model": "jev-latest", // also accepts jev-preview or a versioned model ID
+  // "apiKey": "YOUR_TYPESAFE_API_KEY", // or use keyFilePath / environment variables
   // "keyFilePath": "~/.pi/agent/secrets/jev.key",
+  "headers": {}, // e.g. { "TypeSafe-Danger-Zone-Long-Context": "true" }
+  "perRequestContext": 64000, // server limit: state + all questions
+  "perQuestionContext": 32000, // server limit: state + longest single question
+  "contextSafetyFactor": 0.875, // (0, 1]; planning budgets = floor(limit * factor)
 
   "enableTailInjection": true,
   "enableSubsystems": true,
@@ -150,6 +156,28 @@ Project-local secret-file auto-discovery is intentionally disabled. `/jev-config
   "logDecisions": true,
 }
 ```
+
+### Long context and custom API connections
+
+Model ID, API connection, headers and context limits are explicit configuration; model names do not automatically change budgets. `baseUrl` accepts an API root such as `https://api.typesafe.ai` (appends `/v1/systemone`) or `https://api.typesafe.ai/v1` (appends `/systemone`). Use `endpoint` for an exact URL or a nonstandard proxy route. Configure only one of `baseUrl` and `endpoint` where possible. Changes to connection settings/model/headers require a new navigator session (restart Pi).
+
+To opt into [TypeSafe Long context](https://docs.typesafe.ai/models#long-context), put these fields in the **global** JSONC file:
+
+```jsonc
+{
+  "baseUrl": "https://api.typesafe.ai/v1",
+  "model": "jev-latest",
+  // "apiKey": "YOUR_TYPESAFE_API_KEY",
+  "headers": { "TypeSafe-Danger-Zone-Long-Context": "true" },
+  "perRequestContext": 262000,
+  "perQuestionContext": 262000,
+  "contextSafetyFactor": 0.875,
+}
+```
+
+Both Jev 1.13 and 1.14 support it. This produces two **229,250-token** estimated safe budgets; default configuration retains **56,000 / 28,000**. Routing, partitioning and final HTTP preflight share the same budgets; the independent 255-choice limit is unchanged. The header alone does not enlarge local budgets, and changing local budgets does not enable server-side Long context. Long context has the same per-token price but is slower and less accurate according to TypeSafe; keep defaults unless needed. Memory retrieval candidate limits remain separate.
+
+Custom headers replace the inherited header map rather than merging individual keys. Header names/values are validated; authentication and transport headers (including `Authorization`, `Content-Type`, `Host` and `User-Agent`) cannot be overridden. Set the API key using `apiKey`/`keyFilePath`, not headers. All header values are masked in configuration displays; custom header credentials are redacted from diagnostics/logs for the effective client's lifetime and are never copied into project configs. The public Long Context boolean is not treated as a free-text secret, so task words such as `true` remain intact. Keep the global file private (`chmod 600 ~/.pi/agent/jev-config.jsonc`).
 
 ### Privacy
 

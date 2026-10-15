@@ -1,5 +1,5 @@
 const REDACTED = '[REDACTED]';
-const sensitiveKeys = new Set(['apikey', 'authorization', 'token', 'accesstoken', 'refreshtoken', 'secret', 'password']);
+const sensitiveKeys = new Set(['headers', 'apikey', 'authorization', 'token', 'accesstoken', 'refreshtoken', 'secret', 'password']);
 const isSensitiveKey = (key: string) => sensitiveKeys.has(key.toLowerCase().replace(/[-_]/g, ''));
 
 /** Collect literal credential values, including unused nested project rules. */
@@ -12,7 +12,17 @@ export function sensitiveValues(value: unknown): string[] {
     const visited = sensitive ? sensitiveVisited : ordinaryVisited;
     if (!item || typeof item !== 'object' || visited.has(item)) return;
     visited.add(item);
-    for (const [key, child] of Object.entries(item)) walk(child, sensitive || isSensitiveKey(key));
+    for (const [key, child] of Object.entries(item)) {
+      if (!sensitive && key.toLowerCase() === 'headers' && child && typeof child === 'object' && !Array.isArray(child)) {
+        for (const [name, content] of Object.entries(child)) {
+          // This documented protocol switch is public metadata, not a credential.
+          // Still mask it in the configuration display, but never erase 'true'/'false' from tasks.
+          if (name.toLowerCase() === 'typesafe-danger-zone-long-context' &&
+              typeof content === 'string' && /^(true|false)$/i.test(content.trim())) continue;
+          walk(content, true);
+        }
+      } else walk(child, sensitive || isSensitiveKey(key));
+    }
   };
   walk(value);
   return [...secrets];
@@ -43,15 +53,14 @@ export function redactSensitive(value: unknown, knownSecrets: Iterable<string> =
     .sort((a, b) => b.length - a.length);
   const text = (input: string) => secrets.reduce((result, secret) => result.split(secret).join(REDACTED), input);
   const ancestors = new WeakSet<object>();
-  const clone = (item: unknown): unknown => {
-    if (typeof item === 'string') return text(item);
-    if (!item || typeof item !== 'object') return item;
+  const clone = (item: unknown, sensitive = false): unknown => {
+    if (!item || typeof item !== 'object') return sensitive ? REDACTED : typeof item === 'string' ? text(item) : item;
     if (ancestors.has(item)) return '[Circular]';
     ancestors.add(item);
     try {
-      if (Array.isArray(item)) return item.map(clone);
+      if (Array.isArray(item)) return item.map((child) => clone(child, sensitive));
       return Object.fromEntries(Object.entries(item).map(([key, child]) => [
-        text(key), isSensitiveKey(key) ? REDACTED : clone(child),
+        text(key), key.toLowerCase() === 'headers' ? clone(child, true) : sensitive || isSensitiveKey(key) ? REDACTED : clone(child),
       ]));
     } finally { ancestors.delete(item); }
   };

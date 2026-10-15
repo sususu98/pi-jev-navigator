@@ -1,9 +1,12 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { JevQuestion, JevSystemOneRequest, JevSystemOneResponse } from '../types.js';
+import { JevNavigatorConfig, JevQuestion, JevSystemOneRequest, JevSystemOneResponse } from '../types.js';
+import { sensitiveValues } from '../config/redact.js';
+import { isValidCustomHeaders } from '../config/headers.js';
+import { resolveConnectionEndpoint } from '../config/endpoint.js';
 import { USER_AGENT } from '../version.js';
-import { assertRequestCapacity } from './capacity.js';
+import { assertRequestCapacity, resolveCapacityLimits, type CapacityLimits } from './capacity.js';
 
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -68,11 +71,14 @@ export class JevClient {
     apiKey?: string,
     keyFilePath?: string,
     homeDir: string = os.homedir(),
-    private transport: typeof fetch = globalThis.fetch
+    private transport: typeof fetch = globalThis.fetch,
+    private options: JevNavigatorConfig = {}
   ) {
-    this.endpoint = endpoint || 'https://api.typesafe.ai/v1/systemone';
-    this.model = model || 'jev-latest';
-    this.apiKey = apiKey?.trim() || this.resolveApiKey(keyFilePath, homeDir);
+    if (options.headers !== undefined && !isValidCustomHeaders(options.headers)) throw new Error('Invalid Jev custom headers');
+    this.options = { ...options, headers: { ...options.headers } };
+    this.endpoint = endpoint || resolveConnectionEndpoint(options);
+    this.model = model || options.model || 'jev-latest';
+    this.apiKey = (apiKey ?? options.apiKey)?.trim() || this.resolveApiKey(keyFilePath ?? options.keyFilePath, homeDir);
   }
 
   private resolveApiKey(keyFilePath: string | undefined, homeDir: string): string | null {
@@ -97,6 +103,11 @@ export class JevClient {
   }
 
   public getModel(): string { return this.model; }
+  /** Effective headers remain active until this client is rebuilt, even after config edits. */
+  public getHeaderSecrets(): string[] { return sensitiveValues({ headers: this.options.headers }); }
+  public getCapacityLimits(config: JevNavigatorConfig = {}): CapacityLimits {
+    return resolveCapacityLimits({ ...this.options, ...config });
+  }
 
   public setApiKey(key: string): void { this.apiKey = key.trim() || null; }
   public getApiKey(): string | null { return this.apiKey; }
@@ -105,12 +116,13 @@ export class JevClient {
   public async evaluate(
     request: Omit<JevSystemOneRequest, 'model'>,
     timeoutMs: number = 15000,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    limits: CapacityLimits = this.getCapacityLimits()
   ): Promise<{ response: JevSystemOneResponse; latencyMs: number }> {
     if (!this.apiKey) throw new Error('TypeSafe Jev API Key not configured');
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('Invalid Jev timeout');
     timeoutMs = Math.min(timeoutMs, 10000);
-    assertRequestCapacity(request, this.model);
+    assertRequestCapacity(request, this.model, limits);
 
     const fullPayload: JevSystemOneRequest = { model: this.model, ...request };
     const t0 = Date.now();
@@ -136,6 +148,7 @@ export class JevClient {
       const response = await this.transport(this.endpoint, {
         method: 'POST',
         headers: {
+          ...this.options.headers,
           Authorization: `Bearer ${this.apiKey}`,
           'Content-Type': 'application/json',
           'User-Agent': USER_AGENT,

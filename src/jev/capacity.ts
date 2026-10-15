@@ -1,4 +1,4 @@
-import type { JevQuestion, JevSystemOneRequest } from '../types.js';
+import type { JevNavigatorConfig, JevQuestion, JevSystemOneRequest } from '../types.js';
 
 export const BYTES_PER_TOKEN = 2.85;
 // Jev 1.13: 64K state + all questions; 32K state + the longest question.
@@ -7,6 +7,23 @@ export const MAX_REQUEST_TOKENS = 56000;
 export const MAX_WINDOW_TOKENS = 28000;
 export const MAX_CHOICE_OPTIONS = 255; // includes the none/standard sentinel
 export type RoutingRequest = Omit<JevSystemOneRequest, 'model'>;
+
+export interface CapacityLimits {
+  maxRequestTokens: number;
+  maxWindowTokens: number;
+}
+
+/** Configured server limits with explicit estimation headroom; no model-name guessing. */
+export function resolveCapacityLimits(config: JevNavigatorConfig = {}): CapacityLimits {
+  const total = config.perRequestContext ?? 64000;
+  const window = config.perQuestionContext ?? 32000;
+  const factor = config.contextSafetyFactor ?? 0.875;
+  if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(window) || window <= 0 ||
+      !Number.isFinite(factor) || factor <= 0 || factor > 1) throw new Error('Invalid Jev context configuration');
+  return { maxRequestTokens: Math.floor(total * factor), maxWindowTokens: Math.floor(window * factor) };
+}
+
+const DEFAULT_LIMITS: CapacityLimits = { maxRequestTokens: MAX_REQUEST_TOKENS, maxWindowTokens: MAX_WINDOW_TOKENS };
 
 export interface RequestCapacityEstimate {
   totalTokens: number; windowTokens: number; stateTokens: number; longestQuestionTokens: number;
@@ -39,19 +56,19 @@ export function estimateRequestTokens(request: RoutingRequest, model: string): n
   return estimateRequestCapacity(request, model).totalTokens;
 }
 
-export function fitsRequest(request: RoutingRequest, model: string): boolean {
+export function fitsRequest(request: RoutingRequest, model: string, limits: CapacityLimits = DEFAULT_LIMITS): boolean {
   const estimate = estimateRequestCapacity(request, model);
-  return estimate.totalTokens <= MAX_REQUEST_TOKENS && estimate.windowTokens <= MAX_WINDOW_TOKENS &&
+  return estimate.totalTokens <= limits.maxRequestTokens && estimate.windowTokens <= limits.maxWindowTokens &&
     Object.values(request.questions).every((q) => q.type !== 'choice' || Object.keys(q.criteria).length <= MAX_CHOICE_OPTIONS);
 }
 
-export function assertRequestCapacity(request: RoutingRequest, model: string): void {
-  if (!fitsRequest(request, model)) throw new Error('Jev request exceeds capacity: 56K total / 28K state + longest question safe budgets, or 255-choice limit');
+export function assertRequestCapacity(request: RoutingRequest, model: string, limits: CapacityLimits = DEFAULT_LIMITS): void {
+  if (!fitsRequest(request, model, limits)) throw new Error(`Jev request exceeds capacity: ${limits.maxRequestTokens / 1000}K total / ${limits.maxWindowTokens / 1000}K state + longest question safe budgets, or 255-choice limit`);
 }
 
 /** Split complete independent questions; only the legacy safety choice needs option partitioning. */
-export function partitionCatalog(request: RoutingRequest, model: string): RoutingRequest[] {
-  if (fitsRequest(request, model)) return [request];
+export function partitionCatalog(request: RoutingRequest, model: string, limits: CapacityLimits = DEFAULT_LIMITS): RoutingRequest[] {
+  if (fitsRequest(request, model, limits)) return [request];
   const units: Array<{ id: string; question: JevQuestion }> = [];
   for (const [id, question] of Object.entries(request.questions)) {
     if (id === 'q3_safety_guard' && question.type === 'choice') {
@@ -75,7 +92,7 @@ export function partitionCatalog(request: RoutingRequest, model: string): Routin
   };
   const split = (items: typeof units): RoutingRequest[] => {
     const chunk = make(items);
-    if (fitsRequest(chunk, model)) return [chunk];
+    if (fitsRequest(chunk, model, limits)) return [chunk];
     if (items.length <= 1) throw new Error('Jev task or individual catalog candidate exceeds request capacity');
     const mid = Math.ceil(items.length / 2);
     return [...split(items.slice(0, mid)), ...split(items.slice(mid))];
@@ -84,8 +101,8 @@ export function partitionCatalog(request: RoutingRequest, model: string): Routin
 }
 
 /** Keep every overview line; repeat directory headers when a block crosses batch boundaries. */
-export function partitionOverview(request: RoutingRequest, model: string): RoutingRequest[] {
-  if (fitsRequest(request, model)) return [request];
+export function partitionOverview(request: RoutingRequest, model: string, limits: CapacityLimits = DEFAULT_LIMITS): RoutingRequest[] {
+  if (fitsRequest(request, model, limits)) return [request];
   const target = request.questions.q1_target_subsystem;
   if (target?.type !== 'choice') throw new Error('Jev task exceeds request capacity');
   const ids = new Map(Object.entries(target.criteria).map(([key, directory]) => [directory, key]));
@@ -120,7 +137,7 @@ export function partitionOverview(request: RoutingRequest, model: string): Routi
   };
   const split = (items: typeof records): RoutingRequest[] => {
     const chunk = make(items);
-    if (fitsRequest(chunk, model)) return [chunk];
+    if (fitsRequest(chunk, model, limits)) return [chunk];
     if (items.length <= 1) throw new Error('Jev task or individual overview record exceeds request capacity');
     const mid = Math.ceil(items.length / 2);
     return [...split(items.slice(0, mid)), ...split(items.slice(mid))];

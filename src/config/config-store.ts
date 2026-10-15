@@ -1,6 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { isValidCustomHeaders } from './headers.js';
+import { endpointFromBaseUrl, resolveConnectionEndpoint } from './endpoint.js';
+export { isValidCustomHeaders } from './headers.js';
 import * as jsonc from 'jsonc-parser/lib/esm/main.js';
 import { JevNavigatorConfig, ExecutionMode } from '../types.js';
 import { resolveGitContext } from '../graph/git.js';
@@ -11,7 +14,7 @@ import { resolveEmbeddingKey } from '../memory/vector-index.js';
 export const { applyEdits, modify, parse } = jsonc;
 export type ParseError = jsonc.ParseError;
 
-export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFilePath' | 'endpoint' | 'model' | 'projects' | 'embeddingEndpoint' | 'routingBudgetMs'>> & {
+export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFilePath' | 'endpoint' | 'baseUrl' | 'model' | 'projects' | 'embeddingEndpoint' | 'routingBudgetMs'>> & {
   endpoint: string;
   model: string;
   embeddingEndpoint?: string;
@@ -20,6 +23,10 @@ export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFi
 } = {
   endpoint: 'https://api.typesafe.ai/v1/systemone',
   model: 'jev-latest',
+  headers: {},
+  perRequestContext: 64000,
+  perQuestionContext: 32000,
+  contextSafetyFactor: 0.875,
   enableTailInjection: true,
   enableSubsystems: true,
   enableSkills: true,
@@ -54,11 +61,12 @@ export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFi
   maxScanDepth: 8,
 };
 
-const PROTECTED_PROJECT_KEYS = new Set<keyof JevNavigatorConfig>(['endpoint', 'apiKey', 'keyFilePath', 'embeddingEndpoint', 'embeddingKeyFile']);
+const PROTECTED_PROJECT_KEYS = new Set<keyof JevNavigatorConfig>(['headers', 'endpoint', 'baseUrl', 'apiKey', 'keyFilePath', 'embeddingEndpoint', 'embeddingKeyFile']);
 const DEPRECATED_KEYWORD_KEYS = new Set(['enableKeywordExpansion', 'keywordModel', 'keywordTimeoutMs']);
 const DEPRECATED_KEYWORD_DIAGNOSTIC = '⚠️ Gemini keyword expansion was removed; enableKeywordExpansion/keywordModel/keywordTimeoutMs are ignored.';
 const CONFIG_KEYS = new Set<keyof JevNavigatorConfig>([
-  'apiKey', 'keyFilePath', 'endpoint', 'model', 'enableTailInjection', 'enableSubsystems',
+  'headers', 'perRequestContext', 'perQuestionContext', 'contextSafetyFactor',
+  'apiKey', 'keyFilePath', 'endpoint', 'baseUrl', 'model', 'enableTailInjection', 'enableSubsystems',
   'enableSkills', 'enableMemories', 'executionMode', 'timeoutMs', 'routingBudgetMs', 'skipLoadedSkills',
   'maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'skillApplicabilityThreshold', 'memoryApplicabilityThreshold', 'memoryCandidateLimit', 'memoryCandidateTokens',
   'enableVectorRecall', 'embeddingEndpoint', 'embeddingKeyFile', 'embeddingModel', 'embeddingDims', 'embeddingTimeoutMs', 'vectorCandidateLimit',
@@ -96,7 +104,13 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
       continue;
     }
     const key = rawKey as ConfigKey;
-    const valid = key === 'projects'
+    let validBaseUrl = false;
+    if (key === 'baseUrl' && typeof rawValue === 'string') {
+      try { endpointFromBaseUrl(rawValue); validBaseUrl = true; } catch { /* no untrusted URL in diagnostics */ }
+    }
+    const valid = key === 'baseUrl' ? validBaseUrl : key === 'headers'
+      ? isValidCustomHeaders(rawValue)
+      : key === 'projects'
       ? (typeof rawValue === 'object' && rawValue !== null)
       : key === 'executionMode'
       ? rawValue === 'auto' || rawValue === 'parallel' || rawValue === 'unified'
@@ -108,9 +122,10 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
           : key === 'ignoreDirs'
             ? Array.isArray(rawValue) && rawValue.every((item) => typeof item === 'string')
             : typeof rawValue === 'number' && Number.isFinite(rawValue) &&
-              (key === 'skillApplicabilityThreshold' || key === 'memoryApplicabilityThreshold'
+              (key === 'contextSafetyFactor' ? rawValue > 0 && rawValue <= 1
+                : key === 'skillApplicabilityThreshold' || key === 'memoryApplicabilityThreshold'
                 ? rawValue > 0.5 && rawValue <= 1
-                : (key === 'timeoutMs' || key === 'embeddingTimeoutMs' || key === 'embeddingDims' || key === 'routingBudgetMs') ? Number.isSafeInteger(rawValue) && rawValue > 0
+                : (key === 'timeoutMs' || key === 'embeddingTimeoutMs' || key === 'embeddingDims' || key === 'routingBudgetMs' || key === 'perRequestContext' || key === 'perQuestionContext') ? Number.isSafeInteger(rawValue) && rawValue > 0
                 : ['maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'memoryCandidateLimit', 'memoryCandidateTokens', 'vectorCandidateLimit'].includes(key) ? Number.isSafeInteger(rawValue) && rawValue >= 0
                   : rawValue >= 0);
     if (!valid) {
@@ -124,16 +139,17 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
       : key === 'routingBudgetMs' ? Math.min(rawValue as number, 15000)
       : key === 'vectorCandidateLimit' ? Math.min(rawValue as number, 128)
       : rawValue;
-    result[key] = clamped as never;
+    result[key] = (key === 'headers' ? { ...(clamped as Record<string, string>) } : clamped) as never;
   }
   if (deprecatedKeywordKeySeen) diagnostics.push(DEPRECATED_KEYWORD_DIAGNOSTIC);
   return result;
 }
 
-function parseFile(filePath: string, label: string, diagnostics: string[]): Layer | null {
+function parseFile(filePath: string, label: string, diagnostics: string[], secrets: Set<string>): Layer | null {
   try {
     const errors: ParseError[] = [];
     const value = parse(fs.readFileSync(filePath, 'utf8'), errors, { allowTrailingComma: true });
+    for (const secret of sensitiveValues(value)) secrets.add(secret);
     if (errors.length) throw new Error(`JSONC parse error at offset ${errors[0].offset}`);
     return validateLayer(value, label, diagnostics);
   } catch (err) {
@@ -147,6 +163,7 @@ export class JevConfigStore {
   private projectRoot: string;
   private homeDir: string;
   private diagnostics: string[] = [];
+  private diagnosticSecrets = new Set<string>();
   private globalLayer: Layer = {};
   private projectLayer: Layer = {};
   private globalConfigPath: string | null = null;
@@ -161,7 +178,7 @@ export class JevConfigStore {
 
   public getDiagnostics(): string[] {
     return redactSensitive(this.diagnostics, [
-      ...sensitiveValues(this.config), process.env.TYPESAFE_API_KEY ?? '', process.env.JEV_API_KEY ?? '',
+      ...this.diagnosticSecrets, ...sensitiveValues(this.config), process.env.TYPESAFE_API_KEY ?? '', process.env.JEV_API_KEY ?? '',
       resolveEmbeddingKey(this.config, this.homeDir) ?? '',
     ]) as string[];
   }
@@ -190,7 +207,7 @@ export class JevConfigStore {
           this.diagnostics.push('⚠️ Ignoring protected global file as a project config.');
           continue;
         }
-        const parsed = parseFile(candidate, label, this.diagnostics);
+        const parsed = parseFile(candidate, label, this.diagnostics, this.diagnosticSecrets);
         if (parsed) return { layer: parsed, filePath: candidate };
       }
     }
@@ -220,13 +237,16 @@ export class JevConfigStore {
       if (PROTECTED_PROJECT_KEYS.has(key)) this.diagnostics.push(`⚠️ Ignoring protected project config key: ${key}.`);
     }
     const matchedProjectRule = this.resolveGlobalProjectRule(global.layer.projects);
+    for (const secret of sensitiveValues(overrides)) this.diagnosticSecrets.add(secret);
     const trustedOverrides = validateLayer(overrides, 'constructor', this.diagnostics);
     return {
       ...DEFAULT_CONFIG,
+      headers: {},
       ...this.globalLayer,
       ...matchedProjectRule,
       ...this.projectLayer,
       ...trustedOverrides,
+      endpoint: resolveConnectionEndpoint(trustedOverrides.endpoint || trustedOverrides.baseUrl ? trustedOverrides : this.globalLayer),
     };
   }
 
@@ -282,11 +302,14 @@ export class JevConfigStore {
     return {};
   }
 
-  public get(): JevNavigatorConfig { return { ...this.config }; }
+  public get(): JevNavigatorConfig { return { ...this.config, headers: { ...this.config.headers } }; }
 
   public set(updates: Partial<JevNavigatorConfig>): void {
+    for (const secret of sensitiveValues(updates)) this.diagnosticSecrets.add(secret);
     const valid = validateLayer(updates, 'runtime', this.diagnostics);
-    this.config = { ...this.config, ...valid };
+    this.config = { ...this.config, ...valid,
+      ...(valid.endpoint || valid.baseUrl ? { endpoint: resolveConnectionEndpoint(valid) } : {}),
+    };
     for (const key of Object.keys(valid) as ConfigKey[]) this.explicitKeys.add(key);
   }
 
@@ -341,6 +364,8 @@ export class JevConfigStore {
   public saveGlobalConfig(): string {
     const values: Layer = { ...this.globalLayer };
     for (const key of this.explicitKeys) (values as Record<string, unknown>)[key] = this.config[key];
+    // Switching to a base URL must not leave an old exact endpoint shadowing it after reload.
+    if (this.explicitKeys.has('baseUrl') && !this.explicitKeys.has('endpoint')) values.endpoint = undefined;
     const result = this.writeConfig(path.join(this.homeDir, '.pi', 'agent'), 'jev-config', values, this.globalConfigPath, false);
     this.globalConfigPath = result;
     return result;

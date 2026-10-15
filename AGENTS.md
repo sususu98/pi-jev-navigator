@@ -51,7 +51,8 @@ node scripts/check-package.mjs
 
 ### 3. Dual-Pipeline Capacity (64K Total, 32K State + Longest Question)
 * **Jev 1.13 has two independent per-request limits**: `state + all questions ≤ 64K`, and `state + the longest single question ≤ 32K`. State is ingested once and questions are evaluated in parallel. Source: https://docs.typesafe.ai/models.md. This supersedes the old total-32K assumption. Separate requests never share a capacity window.
-* **Safe planning budgets are 56K total and 28K state + longest question**, leaving 12.5% headroom on each dimension. These are estimates, not tokenizer guarantees.
+* **Default safe planning budgets are 56K total and 28K state + longest question**, leaving 12.5% headroom on each dimension. `perRequestContext` / `perQuestionContext` configure server capacities; `contextSafetyFactor` (default 0.875) applies independently to both. Routing, partitioning and client preflight must share these budgets. These are estimates, not tokenizer guarantees.
+* **Long context is explicit opt-in**: trusted global `headers: { "TypeSafe-Danger-Zone-Long-Context": "true" }` enables 262K on both server dimensions for Jev 1.13/1.14. Set both local context fields to 262000 as well (229250 safe tokens by default). Do not guess capacity from model names, silently enable the header, change default routing, or relax the independent 255-choice cap. Long context is slower/less accurate per official docs.
 * **Track A — Repository Overview**: the repository's CodeGraph/overview, which can be large. Skill catalogs do NOT belong to Track A.
 * **Track B — Hermes Skills + Memories**: Skill metadata and eligible global/current-project Memory candidates belong together in this track. Both tracks receive the current user task needed for relevance evaluation.
 * Estimate both dimensions including task, overview, metadata, question content and request overhead, using the conservative **2.85 bytes/token** approximation. Question-map IDs are excluded from inference per the official API docs; preserve full wire bytes separately for calibration.
@@ -67,6 +68,7 @@ node scripts/check-package.mjs
 * Any network jitter, API error, or timeout must fail open immediately in **0ms**, allowing the main agent to proceed without interruption while logging `bypassed: true`.
 
 ### 5. Security & Scope Boundaries
+* API connection settings (`endpoint` / `baseUrl` / `apiKey` / `keyFilePath`) and custom `headers` are trusted-global-only. Header names/values must be validated, reserved authentication/transport headers rejected, all header values masked in configuration displays, and custom header credentials redacted in diagnostics/logs for the effective client's lifetime. Do not treat the public Long Context boolean as a free-text secret. Never copy these settings into project saves.
 * Global API keys and endpoints configured in `~/.pi/agent/jev-config.jsonc` or `~/.pi/agent/secrets/jev.key` (mode `0600`) must **never be overridden or leaked by untrusted project-local `.pi/jev-config.jsonc`**.
 * Telemetry logs in `~/.pi/agent/jev-sessions/<project-slug>/<session-id>.jsonl` use `0700` directories and `0600` files on POSIX systems. API keys are always redacted in `/jev-config` and logs.
 

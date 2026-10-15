@@ -172,8 +172,19 @@ export interface DispatchDecision {
 export interface JevNavigatorConfig {
   apiKey?: string;
   keyFilePath?: string;
+  /** Exact System One API URL; global configuration only. */
   endpoint?: string;
+  /** API root URL (e.g. https://api.typesafe.ai/v1); global configuration only. */
+  baseUrl?: string;
   model?: string;
+  /** Custom HTTP headers; trusted global configuration only. Values are always redacted. */
+  headers?: Record<string, string>;
+  /** Maximum total state + question tokens per request (default 64000). */
+  perRequestContext?: number;
+  /** Maximum state + longest question tokens (default 32000). */
+  perQuestionContext?: number;
+  /** Planning headroom multiplier, finite in (0, 1] (default 0.875). */
+  contextSafetyFactor?: number;
   enableTailInjection?: boolean;
   enableSubsystems?: boolean;
   enableSkills?: boolean;
