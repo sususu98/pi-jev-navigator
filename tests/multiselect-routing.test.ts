@@ -39,9 +39,14 @@ describe('independent Skill / Memory applicability', () => {
         ? ['candidate', 'question'] : ['boundary', 'candidate', 'question']);
       expect(typeof q.instructions.question).toBe('string');
       if (id.startsWith('q5_memory_')) expect(typeof q.instructions.boundary).toBe('string');
-      expect(Object.keys(q.criteria).sort()).toEqual(['false', 'true']);
-      expect(typeof q.criteria.true).toBe('string');
-      expect(typeof q.criteria.false).toBe('string');
+      if (id.startsWith('q2_skill_')) {
+        // Skill True/False semantics are shared once in state.skill_policy, never per candidate.
+        expect(q).not.toHaveProperty('criteria');
+      } else {
+        expect(Object.keys(q.criteria).sort()).toEqual(['false', 'true']);
+        expect(typeof q.criteria.true).toBe('string');
+        expect(typeof q.criteria.false).toBe('string');
+      }
       const i = Number(id.split('_').at(-1));
       if (id.startsWith('q2_skill_')) expect(q.instructions.candidate).toEqual(skills[i]);
       else {
@@ -52,7 +57,7 @@ describe('independent Skill / Memory applicability', () => {
         expect(q.instructions.candidate.guidance).toContain(memory.rule);
       }
       // Criteria and boundaries must not duplicate candidate-specific data.
-      expect(JSON.stringify(q.criteria)).not.toContain(id.startsWith('q2_skill_') ? skills[i].path : memories[i].rule);
+      if (id.startsWith('q5_memory_')) expect(JSON.stringify(q.criteria)).not.toContain(memories[i].rule);
     }
   });
 

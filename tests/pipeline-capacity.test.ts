@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { JevClient } from '../src/jev/client.ts';
 import { JevDualPipeline } from '../src/jev/pipeline.ts';
-import { JevPrompter } from '../src/jev/prompter.ts';
+import { JevPrompter, SKILL_EVALUATION_POLICY } from '../src/jev/prompter.ts';
 import { estimateRequestTokens, estimateRequestCapacity, fitsRequest, partitionCatalog, MAX_REQUEST_TOKENS, MAX_WINDOW_TOKENS } from '../src/jev/capacity.ts';
 import { formatRoutingStats } from '../src/jev/stats.ts';
 import type { JevSystemOneRequest, MemoryGuard, SkillSummary } from '../src/types.ts';
@@ -121,8 +121,11 @@ describe('bounded Jev tracks and independent catalog routing', () => {
     expect(requests.length).toBeGreaterThan(2);
     const question = new JevPrompter().buildQuestions('', [skills[0]], []).questions.q2_skill_0;
     const overhead = Buffer.byteLength(JSON.stringify(question)) - Buffer.byteLength(JSON.stringify(skills[0]));
-    expect(overhead).toBeLessThan(200);
-    expect((question as any).criteria).toEqual({ true: 'Matches state.skill_policy', false: 'Fails state.skill_policy' });
+    expect(overhead).toBeLessThan(120);
+    // Constant True/False text is shared via state.skill_policy instead of repeated per skill.
+    expect(question).not.toHaveProperty('criteria');
+    expect(SKILL_EVALUATION_POLICY).toContain('True:');
+    expect(SKILL_EVALUATION_POLICY).toContain('False:');
   });
 
   it('enforces dual safe budgets on standalone catalogs and overview tracks too', async () => {
@@ -312,7 +315,11 @@ describe('bounded Jev tracks and independent catalog routing', () => {
   });
 
   it('bounds workers globally and never dispatches queued batches after caller cancellation', async () => {
-    const skills = Array.from({ length: 2000 }, (_, i) => ({ name: `s-${i}`, description: 'small', path: `/s/${i}` }));
+    // Payload must split into more batches than the 4 global workers, so some batches are queued.
+    const skills = Array.from({ length: 2000 }, (_, i) => ({ name: `s-${i}`, description: 'small '.repeat(60), path: `/s/${i}` }));
+    const b = { state: { user_task: inputs.userPrompt, skill_policy: SKILL_EVALUATION_POLICY },
+      questions: new JevPrompter().buildQuestions('', skills, []).questions };
+    expect(partitionCatalog(b as any, 'jev-latest').length).toBeGreaterThan(4);
     const controller = new AbortController();
     let calls = 0;
     const transport = (async (_url, init) => {

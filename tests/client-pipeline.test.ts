@@ -146,7 +146,8 @@ describe('Jev candidate mapping and pipeline', () => {
     const rules = ['Never run destructive production commands'];
     const built = prompter.buildQuestions(inputs.dsl, skills, rules);
     expect(Object.keys(built.dirCriteriaMap)).toHaveLength(2);
-    expect(Object.keys((built.questions.q2_skill_1 as any).criteria)).toEqual(['true', 'false']);
+    expect(built.questions.q2_skill_1).not.toHaveProperty('criteria');
+    expect((built.questions.q2_skill_1 as any).instructions.candidate).toEqual(skills[1]);
     const response = responseFor(built);
     (response.answers.q1_target_subsystem as any).choice = 'dir_1';
     response.answers.q2_skill_1 = { type: 'noul', noul: 0.95 };
@@ -190,7 +191,7 @@ describe('Jev candidate mapping and pipeline', () => {
       const body = JSON.parse(String(init?.body));
       for (const [id, q] of Object.entries(body.questions) as [string, any][]) {
         if (!id.startsWith('q2_skill_')) continue;
-        expect(Object.keys(q.criteria)).toEqual(['true', 'false']);
+        expect(q).not.toHaveProperty('criteria');
         const i = Number(id.slice('q2_skill_'.length));
         expect(q.type).toBe('noul');
         expect(q.instructions.candidate).toEqual(skills[i]);
