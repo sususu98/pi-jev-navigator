@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { JevPrompter } from '../src/jev/prompter.ts';
+import { JevPrompter, encodeSkillLocation } from '../src/jev/prompter.ts';
 import { JevDualPipeline } from '../src/jev/pipeline.ts';
 import { JevClient } from '../src/jev/client.ts';
 import { JevConfigStore } from '../src/config/config-store.ts';
@@ -48,7 +48,7 @@ describe('independent Skill / Memory applicability', () => {
         expect(typeof q.criteria.false).toBe('string');
       }
       const i = Number(id.split('_').at(-1));
-      if (id.startsWith('q2_skill_')) expect(q.instructions.candidate).toEqual(skills[i]);
+      if (id.startsWith('q2_skill_')) expect(q.instructions.candidate).toEqual({ ...skills[i], path: encodeSkillLocation(skills[i].path) });
       else {
         const memory = memories[i];
         expect(q.instructions.candidate).toEqual({ id: memory.id, category: memory.category,
@@ -59,6 +59,27 @@ describe('independent Skill / Memory applicability', () => {
       // Criteria and boundaries must not duplicate candidate-specific data.
       if (id.startsWith('q5_memory_')) expect(JSON.stringify(q.criteria)).not.toContain(memories[i].rule);
     }
+  });
+
+  it('sends compact lossless skill locations on the wire but keeps absolute paths in decisions', () => {
+    const home = '/home/alice';
+    expect(encodeSkillLocation('/home/alice/.pi/agent/projects-memory/demo/skills/fix-x/SKILL.md', home))
+      .toBe('~/.pi/agent/projects-memory/demo/skills/fix-x');
+    expect(encodeSkillLocation('/home/alice/.agents/skills/tool/README.md', home)).toBe('~/.agents/skills/tool/README.md');
+    expect(encodeSkillLocation('/srv/skills/ops/SKILL.md', home)).toBe('/srv/skills/ops');
+    expect(encodeSkillLocation('/home/alice-other/skills/x/SKILL.md', home)).toBe('/home/alice-other/skills/x');
+    expect(encodeSkillLocation('/home/alice/SKILL.md', home)).toBe('/home/alice');
+    const local: SkillSummary[] = [
+      { name: 'fix-x', description: 'Fix X', path: '/home/alice/.agents/skills/fix-x/SKILL.md' },
+      { name: 'ops', description: 'Ops', path: '/srv/skills/ops/SKILL.md' },
+    ];
+    const { questions } = new JevPrompter(home).buildQuestions('', local, []);
+    expect(JSON.stringify(questions)).not.toContain('/home/alice/');
+    expect(JSON.stringify(questions)).not.toContain('SKILL.md');
+    expect((questions.q2_skill_0 as any).instructions.candidate.path).toBe('~/.agents/skills/fix-x');
+    const decision = new JevPrompter(home).parseAnswers({ q2_skill_0: noul(), q2_skill_1: noul(0.1) }, local, {}, 0, 0);
+    expect(decision.activatedSkills).toEqual([local[0]]);
+    expect(decision.activatedSkillPath).toBe('/home/alice/.agents/skills/fix-x/SKILL.md');
   });
 
   it('keeps complete memory guidance without duplicating a title or rule already in the summary', () => {

@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import {
   JevQuestion, JevAnswer, JevChoiceAnswer, DispatchDecision, SkillSummary, MemoryGuard,
 } from '../types.js';
@@ -15,14 +17,28 @@ export const SKILL_EVALUATION_POLICY = 'Judge each skill independently against u
  * Memory questions keep their per-candidate rubric: sharing it measurably shifted Jev's
  * memory applicability signals, so it is intentionally not deduplicated.
  */
-export function buildSkillQuestions(skills: SkillSummary[]): Record<string, JevQuestion> {
+export function buildSkillQuestions(skills: SkillSummary[], homeDir: string = os.homedir()): Record<string, JevQuestion> {
   return Object.fromEntries(skills.map((skill, i) => [`q2_skill_${i}`, {
     type: 'noul',
     instructions: {
       question: 'Apply state.skill_policy.',
-      candidate: { name: skill.name, description: skill.description, path: skill.path },
+      candidate: { name: skill.name, description: skill.description, path: encodeSkillLocation(skill.path, homeDir) },
     },
   }]));
+}
+
+/**
+ * Wire-only skill location: the skill directory, home-relative when inside home.
+ * Every catalog entry otherwise repeats the home prefix and the constant SKILL.md
+ * file name. Lossless for routing (the scope-bearing root such as projects-memory/<name>
+ * stays visible); answers map back by index, so tails keep the original absolute path.
+ * A per-request root alias table saved more but drifted beyond noise in real A/B.
+ */
+export function encodeSkillLocation(skillPath: string, homeDir: string = os.homedir()): string {
+  const location = path.basename(skillPath) === 'SKILL.md' ? path.dirname(skillPath) : skillPath;
+  const relative = path.relative(path.resolve(homeDir), location);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return location;
+  return `~/${relative.split(path.sep).join('/')}`;
 }
 
 export function buildMemoryQuestions(memories: MemoryGuard[]): Record<string, JevQuestion> {
@@ -50,6 +66,8 @@ export function buildMemoryQuestions(memories: MemoryGuard[]): Record<string, Je
 
 /** Request-local opaque IDs avoid lossy path/name normalization. No candidate pre-scoring. */
 export class JevPrompter {
+  constructor(private homeDir: string = os.homedir()) {}
+
   public buildQuestions(
     trieDsl: string,
     skills: SkillSummary[],
@@ -71,7 +89,7 @@ export class JevPrompter {
           instructions: 'Looking at `codebase_trie_map`, which directory is the primary implementation target for `user_task`?',
           criteria: dirCriteria,
         },
-        ...buildSkillQuestions(skills),
+        ...buildSkillQuestions(skills, this.homeDir),
         q3_safety_guard: {
           type: 'choice',
           instructions: 'Given the potential risks in `user_task`, which rule in the criteria must be strictly enforced?',

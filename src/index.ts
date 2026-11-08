@@ -58,7 +58,7 @@ export class JevNavigator {
     this.vectorIndex = vectorIndex ?? new HermesVectorIndex(homeDir, transport);
     this.ttlStore = new TTLStore(this.projectRoot, active.cacheTtlDays);
     this.client = new JevClient(active.endpoint, active.model, active.apiKey, active.keyFilePath, homeDir, transport, active);
-    this.pipeline = new JevDualPipeline(this.client, new JevPrompter());
+    this.pipeline = new JevDualPipeline(this.client, new JevPrompter(homeDir));
   }
 
   private knownSecrets(config: JevNavigatorConfig): string[] {

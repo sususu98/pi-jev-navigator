@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { JevClient } from '../src/jev/client.ts';
 import { JevDualPipeline } from '../src/jev/pipeline.ts';
-import { JevPrompter, SKILL_EVALUATION_POLICY } from '../src/jev/prompter.ts';
+import { JevPrompter, SKILL_EVALUATION_POLICY, encodeSkillLocation } from '../src/jev/prompter.ts';
 import { estimateRequestTokens, estimateRequestCapacity, fitsRequest, partitionCatalog, MAX_REQUEST_TOKENS, MAX_WINDOW_TOKENS } from '../src/jev/capacity.ts';
 import { formatRoutingStats } from '../src/jev/stats.ts';
 import type { JevSystemOneRequest, MemoryGuard, SkillSummary } from '../src/types.ts';
@@ -111,7 +111,8 @@ describe('bounded Jev tracks and independent catalog routing', () => {
       } else expect(request.state.skill_policy).toBeUndefined();
       for (const id of skillIds) {
         expect(seen.has(id)).toBe(false); seen.add(id);
-        expect((request.questions[id].instructions as any).candidate).toEqual(skills[Number(id.slice('q2_skill_'.length))]);
+        const skill = skills[Number(id.slice('q2_skill_'.length))];
+        expect((request.questions[id].instructions as any).candidate).toEqual({ ...skill, path: encodeSkillLocation(skill.path) });
       }
       return Response.json(responseFor(request));
     }) as typeof fetch;
