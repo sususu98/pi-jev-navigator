@@ -368,7 +368,9 @@ for await (const line of rl) {
     expect((await index.sync(root, { embeddingEndpoint: validBin })).status).toBe('ready');
 
     const wrongModelBin = makeFakeDigupBinary({ model: 'unexpected/model-v1' });
-    const mismatch = await index.search('Orchid', root, { embeddingEndpoint: wrongModelBin });
+    // This assertion tests model validation, not process startup timing; keep the
+    // separate 40ms case below as the explicit deadline regression.
+    const mismatch = await index.search('Orchid', root, { embeddingEndpoint: wrongModelBin, embeddingTimeoutMs: 2000 });
     expect(mismatch.status).toBe('model_mismatch');
 
     const slowBin = makeFakeDigupBinary({ delayMs: 250 });
