@@ -24,21 +24,45 @@ export function normalizeSkillPath(
   }
 }
 
-function extractReadPath(argumentsPayload: unknown): string | undefined {
+function parseArgumentsObject(argumentsPayload: unknown): Record<string, unknown> | undefined {
   if (!argumentsPayload) return undefined;
   if (typeof argumentsPayload === 'object' && argumentsPayload !== null) {
-    const p = (argumentsPayload as { path?: unknown }).path;
-    return typeof p === 'string' ? p : undefined;
+    return argumentsPayload as Record<string, unknown>;
   }
   if (typeof argumentsPayload === 'string') {
     try {
       const parsed = JSON.parse(argumentsPayload);
-      if (typeof parsed?.path === 'string') return parsed.path;
+      if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>;
     } catch {
       return undefined;
     }
   }
   return undefined;
+}
+
+/**
+ * Extract SKILL.md paths read by either a direct `read` toolCall or a `codemode`
+ * script invoking `tools.read({ path: "...SKILL.md" })`.
+ */
+function extractSkillReadPaths(part: { name?: unknown; arguments?: unknown }): string[] {
+  const args = parseArgumentsObject(part.arguments);
+  if (!args) return [];
+  if (part.name === 'read') {
+    const p = typeof args.path === 'string' ? args.path.trim() : '';
+    return /skill\.md$/i.test(p) ? [p] : [];
+  }
+  if (part.name === 'codemode' && typeof args.code === 'string') {
+    const results: string[] = [];
+    // Match tools.read({ ... path: "..." | '...' | `...` ... })
+    const readCallRe = /\btools\s*\.\s*read\s*\(\s*\{[\s\S]*?\bpath\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\$]*(?:\\.[^`\\$]*)*)`)/g;
+    let m: RegExpExecArray | null;
+    while ((m = readCallRe.exec(args.code)) !== null) {
+      const raw = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+      if (raw && /skill\.md$/i.test(raw)) results.push(raw);
+    }
+    return results;
+  }
+  return [];
 }
 
 /**
@@ -58,17 +82,17 @@ export function collectLoadedSkillPaths(
     }
   }
   const active = entries.slice(startIndex);
-  const toolCalls = new Map<string, string>(); // toolCallId -> normalizedPath
+  const toolCalls = new Map<string, string[]>(); // toolCallId -> normalizedPaths
 
   for (const entry of active) {
     if (entry?.type !== 'message') continue;
     const msg = entry.message;
     if (!msg || msg.role !== 'assistant' || !Array.isArray(msg.content)) continue;
     for (const part of msg.content) {
-      if (part && typeof part === 'object' && part.type === 'toolCall' && part.name === 'read') {
-        const rawPath = extractReadPath(part.arguments);
-        if (typeof rawPath === 'string' && rawPath.trim().endsWith('SKILL.md')) {
-          toolCalls.set(part.id, normalizeSkillPath(rawPath, cwd, homeDir));
+      if (part && typeof part === 'object' && part.type === 'toolCall' && typeof part.id === 'string') {
+        const rawPaths = extractSkillReadPaths(part);
+        if (rawPaths.length > 0) {
+          toolCalls.set(part.id, rawPaths.map((rawPath) => normalizeSkillPath(rawPath, cwd, homeDir)));
         }
       }
     }
@@ -81,8 +105,9 @@ export function collectLoadedSkillPaths(
     if (!msg || msg.role !== 'toolResult') continue;
     const callId = msg.toolCallId || msg.tool_call_id;
     if (callId && toolCalls.has(callId) && msg.isError !== true) {
-      const normalized = toolCalls.get(callId);
-      if (normalized) loaded.add(normalized);
+      for (const normalized of toolCalls.get(callId) ?? []) {
+        loaded.add(normalized);
+      }
     }
   }
   return loaded;
@@ -122,16 +147,16 @@ export function computeSkillOutcome(
     if (lastUserIdx >= 0) runEntries = entries.slice(lastUserIdx + 1);
   }
 
-  const toolCalls = new Map<string, string>(); // toolCallId -> rawPath
+  const toolCalls = new Map<string, string[]>(); // toolCallId -> rawPaths
   for (const entry of runEntries) {
     if (entry?.type !== 'message') continue;
     const msg = entry.message;
     if (!msg || msg.role !== 'assistant' || !Array.isArray(msg.content)) continue;
     for (const part of msg.content) {
-      if (part && typeof part === 'object' && part.type === 'toolCall' && part.name === 'read') {
-        const rawPath = extractReadPath(part.arguments);
-        if (typeof rawPath === 'string' && rawPath.trim().endsWith('SKILL.md')) {
-          toolCalls.set(part.id, rawPath);
+      if (part && typeof part === 'object' && part.type === 'toolCall' && typeof part.id === 'string') {
+        const rawPaths = extractSkillReadPaths(part);
+        if (rawPaths.length > 0) {
+          toolCalls.set(part.id, rawPaths);
         }
       }
     }
@@ -144,7 +169,7 @@ export function computeSkillOutcome(
     if (!msg || msg.role !== 'toolResult') continue;
     const callId = msg.toolCallId || msg.tool_call_id;
     if (callId && toolCalls.has(callId) && msg.isError !== true) {
-      successfulReads.push(toolCalls.get(callId)!);
+      successfulReads.push(...(toolCalls.get(callId) ?? []));
     }
   }
 

@@ -56,7 +56,7 @@ describe('bounded branch-local routing context',()=>{
       {type:'message',message:{role:'toolResult',content:'TOOL_SECRET_PATH=/etc/passwd'}},
       {type:'message',message:{role:'assistant',content:[
         {type:'toolCall',name:'edit',arguments:{path:'/Users/example/repo/src/memory/vector-index.ts'}},
-        {type:'toolCall',name:'read',arguments:{path:'./src/injector/tail-ledger.ts'}},
+        {type:'toolCall',name:'codemode',arguments:{code:'await tools.read({ path: "./src/injector/tail-ledger.ts" });'}},
         {type:'toolCall',name:'read',arguments:{path:'/etc/hosts'}},
       ]}},
     ];

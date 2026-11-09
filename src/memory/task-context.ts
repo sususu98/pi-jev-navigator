@@ -90,18 +90,29 @@ export function collectBranchFileSignals(
       if (!part || typeof part !== 'object' || part.type !== 'toolCall') continue;
       const args = (part as { arguments?: Record<string, unknown> }).arguments;
       if (!args || typeof args !== 'object') continue;
-      const rawPath = typeof args.path === 'string' ? args.path
-        : typeof args.file_path === 'string' ? args.file_path : '';
-      if (!rawPath) continue;
-      let clean = rawPath.trim().replace(/\\/g, '/');
-      if (prefix && clean.startsWith(prefix)) clean = clean.slice(prefix.length);
-      if (clean.startsWith('./')) clean = clean.slice(2);
-      if (!clean || clean.startsWith('/') || clean.startsWith('..') || clean.length > 120) continue;
-      if (/^[\p{L}\p{N}_./-]+$/u.test(clean) && !seen.has(clean)) {
-        seen.add(clean);
-        paths.push(clean);
-        if (paths.length >= 6) break;
+      const candidatePaths: string[] = [];
+      if (typeof args.path === 'string') candidatePaths.push(args.path);
+      else if (typeof args.file_path === 'string') candidatePaths.push(args.file_path);
+      else if (typeof args.code === 'string') {
+        const codePathRe = /\btools\s*\.\s*(?:read|edit|write)\s*\(\s*\{[\s\S]*?\bpath\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\$]*(?:\\.[^`\\$]*)*)`)/g;
+        let m: RegExpExecArray | null;
+        while ((m = codePathRe.exec(args.code)) !== null) {
+          const extracted = m[1] ?? m[2] ?? m[3] ?? '';
+          if (extracted) candidatePaths.push(extracted);
+        }
       }
+      for (const rawPath of candidatePaths) {
+        let clean = rawPath.trim().replace(/\\/g, '/');
+        if (prefix && clean.startsWith(prefix)) clean = clean.slice(prefix.length);
+        if (clean.startsWith('./')) clean = clean.slice(2);
+        if (!clean || clean.startsWith('/') || clean.startsWith('..') || clean.length > 120) continue;
+        if (/^[\p{L}\p{N}_./-]+$/u.test(clean) && !seen.has(clean)) {
+          seen.add(clean);
+          paths.push(clean);
+          if (paths.length >= 6) break;
+        }
+      }
+      if (paths.length >= 6) break;
     }
   }
   return paths;

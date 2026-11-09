@@ -154,8 +154,8 @@ describe('effectiveness improvements: caps, budgets, skill dedup, and outcome te
         // Read skillErr with error -> should be ignored
         { type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c3', name: 'read', arguments: { path: skillErr } }] } },
         { type: 'message', message: { role: 'toolResult', toolCallId: 'c3', isError: true } },
-        // Read skillC after compaction with ~ path
-        { type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c4', name: 'read', arguments: { path: skillC } }] } },
+        // Read skillC after compaction via codemode tools.read({ path: ... })
+        { type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c4', name: 'codemode', arguments: { code: `const res = await Promise.allSettled([tools.read({ path: ${JSON.stringify(skillC)} })]);` } }] } },
         { type: 'message', message: { role: 'toolResult', toolCallId: 'c4' } }, // isError undefined = non-error
       ];
 
