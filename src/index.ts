@@ -181,14 +181,15 @@ export class JevNavigator {
       const graph = config.enableSubsystems !== false ? this.getOrGenerateCodeGraph() : { dsl: '', estimatedTokens: 0 };
       const skills: SkillSummary[] = [];
       if (config.enableSkills !== false) {
-        const candidates = options.skills === undefined ? this.collector.collectSkills(this.projectRoot)
+        const rawCandidates = options.skills === undefined ? this.collector.collectSkills(this.projectRoot)
           : [...options.skills, ...this.collector.collectLearnedSkills(this.projectRoot)];
+        const deduped: SkillSummary[] = [];
         const names = new Set<string>();
         const loadedSet = config.skipLoadedSkills !== false && options.loadedSkillPaths
           ? (options.loadedSkillPaths instanceof Set ? options.loadedSkillPaths : new Set(options.loadedSkillPaths))
           : undefined;
 
-        for (const skill of candidates) {
+        for (const skill of rawCandidates) {
           if (loadedSet) {
             const normalized = normalizeSkillPath(skill.path, this.projectRoot, this.homeDir);
             if (loadedSet.has(normalized)) {
@@ -196,8 +197,9 @@ export class JevNavigator {
               continue;
             }
           }
-          if (!names.has(skill.name)) { skills.push(skill); names.add(skill.name); }
+          if (!names.has(skill.name)) { deduped.push(skill); names.add(skill.name); }
         }
+        skills.push(...this.collector.orderGlobalFirst(deduped, this.projectRoot));
       }
       skillsCount = skills.length;
 

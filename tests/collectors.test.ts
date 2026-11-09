@@ -53,6 +53,40 @@ describe('skill catalog discovery', () => {
     expect(new SkillCollector(home).collectSkills(root).map((entry) => entry.name).sort())
       .toEqual(['home-custom', 'project-custom', 'user-custom']);
   });
+
+  it('orders global skills before project skills while keeping project override precedence on name collisions', () => {
+    put(path.join(home, '.agents/skills/global-a/SKILL.md'), skill('global-a', 'Global A'));
+    put(path.join(home, '.agents/skills/shared/SKILL.md'), skill('shared', 'Global Shared'));
+    put(path.join(home, '.pi/agent/pi-hermes-memory/skills/global-hermes/SKILL.md'), skill('global-hermes', 'Global Hermes'));
+    put(path.join(root, '.agents/skills/project-local/SKILL.md'), skill('project-local', 'Project Local'));
+    put(path.join(root, '.agents/skills/shared/SKILL.md'), skill('shared', 'Project Shared Override'));
+    put(path.join(home, '.pi/agent/projects-memory/repo/skills/project-hermes/SKILL.md'), skill('project-hermes', 'Project Hermes'));
+
+    const collector = new SkillCollector(home);
+    const found = collector.collectSkills(root);
+    expect(found.map((entry) => entry.name)).toEqual([
+      'global-a',
+      'global-hermes',
+      'project-local',
+      'shared',
+      'project-hermes',
+    ]);
+    expect(found.find((entry) => entry.name === 'shared')?.description).toBe('Project Shared Override');
+
+    // Also verify orderGlobalFirst when host options.skills puts project skills first
+    const reordered = collector.orderGlobalFirst([
+      { name: 'project-local', description: 'Project Local', path: path.join(root, '.agents/skills/project-local/SKILL.md') },
+      { name: 'global-a', description: 'Global A', path: path.join(home, '.agents/skills/global-a/SKILL.md') },
+      { name: 'global-hermes', description: 'Global Hermes', path: path.join(home, '.pi/agent/pi-hermes-memory/skills/global-hermes/SKILL.md') },
+      { name: 'project-hermes', description: 'Project Hermes', path: path.join(home, '.pi/agent/projects-memory/repo/skills/project-hermes/SKILL.md') },
+    ], root);
+    expect(reordered.map((entry) => entry.name)).toEqual([
+      'global-a',
+      'global-hermes',
+      'project-local',
+      'project-hermes',
+    ]);
+  });
 });
 
 describe('memory candidate identity', () => {
