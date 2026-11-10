@@ -8,15 +8,13 @@ export class TailInjector {
     if (decision.bypassed) return '';
     const contentLines: string[] = [];
 
-    if (decision.targetSubsystems && decision.targetSubsystems.length > 0) {
-      contentLines.push(`• Target Subsystem: \`${decision.targetSubsystems.join(', ')}\``);
-    }
-
     if (decision.targetFiles && decision.targetFiles.length > 0) {
       contentLines.push(`• Target Files:`);
       for (const file of decision.targetFiles) {
         contentLines.push(`  - ${file}`);
       }
+    } else if (decision.targetSubsystems && decision.targetSubsystems.length > 0) {
+      contentLines.push(`• Target Subsystem: \`${decision.targetSubsystems.join(', ')}\``);
     }
 
     const skills = decision.activatedSkills ?? (decision.activatedSkill

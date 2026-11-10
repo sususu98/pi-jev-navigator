@@ -136,7 +136,7 @@ export function boundMemoryCandidates(rows: Row[][], maxCandidates: number, maxT
 } {
   const unique = new Set<number>();
   const memories: MemoryGuard[] = [];
-  const bytes = () => Buffer.byteLength(JSON.stringify(buildMemoryQuestions(memories)), 'utf8');
+  let totalBytes = 2; // '{}'
   let limited = false;
   const retrieved = new Set(rows.flat().map((r) => r.id)).size;
   // Interleave lexical sources; stable IDs deduplicate complete records.
@@ -147,13 +147,16 @@ export function boundMemoryCandidates(rows: Row[][], maxCandidates: number, maxT
       unique.add(row.id);
       const memory = memoryFromRow(row);
       if (memories.length >= maxCandidates) { limited = true; continue; }
-      memories.push(memory);
-      if (Math.ceil(bytes() / 2.85) > maxTokens) {
-        memories.pop(); limited = true; continue; // skip whole record, never slice a rule
+      const itemBytes = Buffer.byteLength(JSON.stringify(buildMemoryQuestions([memory])), 'utf8') - 2;
+      const nextBytes = totalBytes + (memories.length > 0 ? 1 : 0) + itemBytes;
+      if (Math.ceil(nextBytes / 2.85) > maxTokens) {
+        limited = true; continue; // skip whole record, never slice a rule
       }
+      memories.push(memory);
+      totalBytes = nextBytes;
     }
   }
-  return { memories, retrieved, budgetLimited: limited, estimatedTokens: memories.length ? Math.ceil(bytes() / 2.85) : 0 };
+  return { memories, retrieved, budgetLimited: limited, estimatedTokens: memories.length ? Math.ceil(totalBytes / 2.85) : 0 };
 }
 
 /** Versioned read-only adapter for Hermes' memories + trigram FTS5 schema.
@@ -174,7 +177,7 @@ export class HermesMemoryRetriever {
     try {
       if (options.signal?.aborted) { stats.status = 'cancelled'; return { memories: [], stats }; }
       const maxCandidates = Math.min(options.maxCandidates ?? 64, 254);
-      const maxTokens = Math.min(options.maxTokens ?? 8000, 28000);
+      const maxTokens = Math.min(options.maxTokens ?? 8000, 48000);
       if (maxCandidates <= 0 || maxTokens <= 0) { stats.status = 'disabled'; return { memories: [], stats }; }
       const scope = resolveHermesScope(projectRoot, this.homeDir);
       const file = path.join(scope.memoryDir, 'sessions.db');
@@ -213,31 +216,59 @@ export class HermesMemoryRetriever {
       const fusedScores = new Map<number, number>();
       const matchedViews = new Map<number, Map<string, number>>();
       const guardIds = new Set<number>();
+      const freqStmt = db.prepare(`
+        SELECT count(*) AS n FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+        WHERE memory_fts MATCH ? AND (m.project IS NULL OR m.project = ?)${targetFilter}`);
+      const channelFilters: Record<'guards' | 'lessons' | 'general', string> = {
+        guards: " AND (m.category IN ('correction', 'preference') OR m.target = 'user')",
+        lessons: " AND m.target = 'failure'",
+        general: '',
+      };
+      const bm25Stmts = {
+        guards: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.guards}${targetFilter}
+          ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
+        lessons: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.lessons}${targetFilter}
+          ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
+        general: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.general}${targetFilter}
+          ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
+      };
+      const recentStmts = {
+        guards: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.guards}${targetFilter}
+          ORDER BY m.created DESC, m.id DESC LIMIT 4`),
+        lessons: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.lessons}${targetFilter}
+          ORDER BY m.created DESC, m.id DESC LIMIT 4`),
+        general: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.general}${targetFilter}
+          ORDER BY m.created DESC, m.id DESC LIMIT 4`),
+      };
+      const bm25Limit = Math.min(maxCandidates, 20);
+      const scopes = project === null ? [null] : [project, null];
       const recall = (queries: string[]): boolean => {
-        const frequencies = new Map(queries.map(query => [query, Number((db!.prepare(`
-          SELECT count(*) AS n FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-          WHERE memory_fts MATCH ? AND (m.project IS NULL OR m.project = ?)${targetFilter}` )
-          .get(query, project) as { n: number }).n)]));
         for (const query of queries) {
+          if (options.signal?.aborted) return false;
+          const freq = Number((freqStmt.get(query, project) as { n: number }).n);
+          if (!freq) continue;
           const evidence = new Map<number, number>();
-          for (const channelType of ['guards', 'lessons', 'general']) {
-            for (const scope of project === null ? [null] : [project, null]) {
+          for (const channelType of ['guards', 'lessons', 'general'] as const) {
+            for (const scope of scopes) {
               if (options.signal?.aborted) return false;
               stats.queries++;
-              const filter = channelType === 'guards' ? " AND (m.category IN ('correction', 'preference') OR m.target = 'user')"
-                : channelType === 'lessons' ? " AND m.target = 'failure'" : '';
-              const rows = db!.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-                FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-                WHERE memory_fts MATCH ? AND m.project IS ?${filter}${targetFilter}
-                ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`)
-                .all(query, scope, Math.min(maxCandidates, 20)) as unknown as Row[];
+              const rows = bm25Stmts[channelType].all(query, scope, bm25Limit) as unknown as Row[];
               // A small fresh lexical view lets later corrections compete with old
               // highly repeated records. Recency is recall diversity, not applicability.
               stats.queries++;
-              const recent = db!.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-                FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-                WHERE memory_fts MATCH ? AND m.project IS ?${filter}${targetFilter}
-                ORDER BY m.created DESC, m.id DESC LIMIT 4`).all(query, scope) as unknown as Row[];
+              const recent = recentStmts[channelType].all(query, scope) as unknown as Row[];
               const views = [rows, recent];
               for (const view of views) view.forEach((row, rank) => {
                 fusedRows.set(row.id, row);
@@ -247,7 +278,7 @@ export class HermesMemoryRetriever {
               });
             }
           }
-          const weight = 1 / Math.sqrt(Math.max(1, frequencies.get(query)!));
+          const weight = 1 / Math.sqrt(Math.max(1, freq));
           // Correlated variants of one identifier must not accumulate unrestricted
           // votes. Retain the strongest lexical view; additional hits are not semantics.
           for (const [id, score] of evidence) {
