@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { resolveHermesScope, HERMES_MEMORY_TARGETS } from './hermes-scope.js';
+import { isMemoryRuleLoaded, normalizeMemoryRule } from './loaded-memories.js';
 import { buildMemoryQuestions } from '../jev/prompter.js';
 import type { MemoryGuard, MemoryRetrievalStats } from '../types.js';
 
@@ -15,6 +16,7 @@ export interface RetrievalOptions {
   maxTokens?: number;
   signal?: AbortSignal;
   contextText?: string;
+  loadedMemoryRules?: ReadonlySet<string> | Iterable<string>;
   /** Vector recall channel outcome. `ids` are ranked `hermes_<id>` strings; only
    * `ready` results with ids fuse into candidates. Similarity is recall, not relevance. */
   vector?: {
@@ -388,8 +390,23 @@ export class HermesMemoryRetriever {
             .map(entry => entry.row);
         })()
         : lexical;
-      const bounded = boundMemoryCandidates([ranked], maxCandidates, maxTokens);
-      Object.assign(stats, { retrieved: bounded.retrieved, candidates: bounded.memories.length,
+      const loadedSet = options.loadedMemoryRules
+        ? (options.loadedMemoryRules instanceof Set
+          ? options.loadedMemoryRules
+          : new Set(Array.from(options.loadedMemoryRules, r => normalizeMemoryRule(r)).filter(Boolean)))
+        : undefined;
+      let skippedLoaded = 0;
+      const filteredRanked = loadedSet && loadedSet.size > 0
+        ? ranked.filter(row => {
+          if (isMemoryRuleLoaded(row.content, loadedSet)) {
+            skippedLoaded++;
+            return false;
+          }
+          return true;
+        })
+        : ranked;
+      const bounded = boundMemoryCandidates([filteredRanked], maxCandidates, maxTokens);
+      Object.assign(stats, { retrieved: ranked.length, skippedLoaded, candidates: bounded.memories.length,
         candidateIds: bounded.memories.map(memory => memory.id),
         budgetLimited: bounded.budgetLimited, estimatedTokens: bounded.estimatedTokens });
       if (!bounded.memories.length) stats.status = 'empty';

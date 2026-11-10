@@ -63,4 +63,55 @@ describe('bounded branch-local routing context',()=>{
     const files=collectBranchFileSignals(entries,'/Users/example/repo');
     expect(files).toEqual(['src/memory/vector-index.ts','src/injector/tail-ledger.ts']);
   });
+  it('omits pure memory-mutation meta-turns so echoed memory receipts do not pollute subsequent topic routing', () => {
+    const entries = [
+      { type: 'message', message: { role: 'user', content: '重新完整 ASR' } },
+      {
+        type: 'message',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'toolCall', id: 'tc1', name: 'codemode', arguments: { code: 'await tools.bash({ command: "echo asr" })' } },
+            { type: 'text', text: '完整原文件一次性 ASR 逐字转写结果如下' },
+          ],
+        },
+      },
+      { type: 'message', message: { role: 'user', content: '以后的音频转写文字你就直接 inline_data 记好了' } },
+      {
+        type: 'message',
+        message: {
+          role: 'assistant',
+          content: [
+            {
+              type: 'toolCall',
+              id: 'tc2',
+              name: 'codemode',
+              arguments: {
+                code: 'await tools.memory_search({ query: "音频" }); await tools.memory_replace({ target: "failure", old_text: "a", content: "b" });',
+              },
+            },
+            { type: 'text', text: '已经牢牢写入持久记忆了！后续所有音频转写任务都会严格执行 inline_data' },
+          ],
+        },
+      },
+      { type: 'message', message: { role: 'user', content: '删除这一段' } },
+      {
+        type: 'message',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'toolCall', id: 'tc3', name: 'memory_remove', arguments: { target: 'failure', old_text: 'b' } },
+            { type: 'toolCall', id: 'tc4', name: 'memory_add', arguments: { target: 'failure', content: 'c' } },
+            { type: 'text', text: '已将该段从持久记忆中删除' },
+          ],
+        },
+      },
+    ];
+
+    const collected = collectTaskContext(entries);
+    expect(collected).toEqual([
+      { role: 'user', text: '重新完整 ASR' },
+      { role: 'assistant', text: '完整原文件一次性 ASR 逐字转写结果如下' },
+    ]);
+  });
 });

@@ -18,6 +18,7 @@ import { JevDualPipeline } from './jev/pipeline.js';
 import { formatRoutingStats, formatMemoryRetrieval } from './jev/stats.js';
 import { resolveGitContext } from './graph/git.js';
 import { normalizeSkillPath } from './skills/loaded-skills.js';
+import { isMemoryRuleLoaded, normalizeMemoryRule } from './memory/loaded-memories.js';
 import { registerRuntimeHooks } from './runtime.js';
 import type { JevNavigatorConfig, DispatchDecision, SkillSummary, MemoryRetrievalStats } from './types.js';
 
@@ -30,6 +31,7 @@ export interface EvaluationOptions {
   signal?: AbortSignal;
   recentContext?: TaskContextMessage[];
   loadedSkillPaths?: Set<string> | string[];
+  loadedMemoryRules?: Set<string> | string[];
   branchFiles?: string[];
 }
 
@@ -150,6 +152,7 @@ export class JevNavigator {
       : options.signal;
 
     let skillsSkippedLoaded = 0;
+    let memoriesSkippedLoaded = 0;
     let skillsCount = 0;
     try {
       if (!this.hasApiKey() || effectiveSignal?.aborted) return null;
@@ -207,6 +210,10 @@ export class JevNavigator {
       const vectorResult = vectorPromise ? await vectorPromise : undefined;
       const vectorWait = Date.now() - tBeforeVectorAwait;
 
+      const loadedMemorySet = config.skipLoadedMemories !== false && options.loadedMemoryRules
+        ? new Set(Array.from(options.loadedMemoryRules, r => normalizeMemoryRule(r)).filter(Boolean))
+        : undefined;
+
       const retrieval = config.enableMemories !== false
         ? this.memoryRetriever.retrieve(userPrompt, this.projectRoot, {
           maxCandidates: config.memoryCandidateLimit,
@@ -217,9 +224,20 @@ export class JevNavigator {
             ...safeBranchFiles,
           ].join('\n'),
           vector: vectorResult,
+          loadedMemoryRules: loadedMemorySet,
         }) : undefined;
       this.lastMemoryRetrieval = retrieval?.stats;
-      const memories = retrieval?.memories ?? [];
+      memoriesSkippedLoaded = retrieval?.stats.skippedLoaded ?? 0;
+      const rawMemories = retrieval?.memories ?? [];
+      const memories = loadedMemorySet && loadedMemorySet.size > 0
+        ? rawMemories.filter(memory => {
+          if (isMemoryRuleLoaded(memory.rule, loadedMemorySet)) {
+            memoriesSkippedLoaded++;
+            return false;
+          }
+          return true;
+        })
+        : rawMemories;
       const localCollectionEnd = Date.now();
       const vector_ms = vectorResult?.latencyMs ?? 0;
       const collect_ms = Math.max(0, (localCollectionEnd - localCollectionStart) - vectorWait);
@@ -230,6 +248,7 @@ export class JevNavigator {
         this.writeTelemetry(userPrompt, {
           bypassed: true, bypass_reason: 'routing budget exceeded', latency_ms: elapsedLocal,
           timing, skill_candidates: skillsCount, skill_scores: [], skills_skipped_loaded: skillsSkippedLoaded,
+          memories_skipped_loaded: memoriesSkippedLoaded,
           ...contextFields, memory_retrieval: retrieval?.stats,
         }, sessionMeta);
         return null;
@@ -265,6 +284,7 @@ export class JevNavigator {
           bypassed: true, bypass_reason: bypassReason, latency_ms: total_ms,
           timing, skill_candidates: decision?.skillCandidates ?? skillsCount, skill_scores: decision?.skillScores ?? [],
           skills_skipped_loaded: skillsSkippedLoaded,
+          memories_skipped_loaded: memoriesSkippedLoaded,
           ...contextFields, memory_retrieval: retrieval?.stats,
           request_usage: decision?.requestUsage, completed_input_tokens: decision?.requestUsage?.reduce((sum, request) => sum + request.inputTokens, 0),
         }, sessionMeta);
@@ -275,7 +295,11 @@ export class JevNavigator {
       decision.skillCandidates = decision.skillCandidates ?? skillsCount;
       decision.decisionTs = started;
       this.lastDecision = decision;
-      this.logDecisionToFile(userPrompt, decision, sessionMeta, { ...contextFields, skills_skipped_loaded: skillsSkippedLoaded });
+      this.logDecisionToFile(userPrompt, decision, sessionMeta, {
+        ...contextFields,
+        skills_skipped_loaded: skillsSkippedLoaded,
+        memories_skipped_loaded: memoriesSkippedLoaded,
+      });
       return decision;
     } catch (error) {
       const elapsedError = Date.now() - started;
@@ -283,6 +307,7 @@ export class JevNavigator {
         bypassed: true, bypass_reason: error instanceof Error ? error.message : 'error', latency_ms: elapsedError,
         timing: { collect_ms: 0, vector_ms: 0, jev_ms: 0, total_ms: elapsedError },
         skill_candidates: skillsCount, skill_scores: [], skills_skipped_loaded: skillsSkippedLoaded,
+        memories_skipped_loaded: memoriesSkippedLoaded,
         ...contextFields,
       }, sessionMeta);
       return null;

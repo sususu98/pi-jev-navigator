@@ -31,20 +31,58 @@ function messageText(content: unknown): string {
     ? content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : '';
 }
 
+function isMemoryMutationOnlyToolCalls(content: unknown): { hasMemoryMutation: boolean; hasOtherTool: boolean } {
+  if (!Array.isArray(content)) return { hasMemoryMutation: false, hasOtherTool: false };
+  let hasMemoryMutation = false;
+  let hasOtherTool = false;
+  for (const part of content) {
+    if (!part || typeof part !== 'object' || part.type !== 'toolCall') continue;
+    const name = typeof (part as { name?: unknown }).name === 'string' ? (part as { name: string }).name : '';
+    const args = (part as { arguments?: Record<string, unknown> }).arguments;
+    if (name === 'memory_add' || name === 'memory_replace' || name === 'memory_remove') {
+      hasMemoryMutation = true;
+    } else if (name === 'memory_search') {
+      // neutral helper in memory-editing turns
+    } else if (name === 'codemode' && args && typeof args.code === 'string') {
+      const code = args.code;
+      const calls = [...code.matchAll(/\btools\s*\.\s*([A-Za-z0-9_]+)\s*\(/g)].map(m => m[1]);
+      if (calls.some(c => c === 'memory_add' || c === 'memory_replace' || c === 'memory_remove')) {
+        hasMemoryMutation = true;
+      }
+      if (calls.some(c => !c.startsWith('memory_'))) {
+        hasOtherTool = true;
+      }
+    } else {
+      hasOtherTool = true;
+    }
+  }
+  return { hasMemoryMutation, hasOtherTool };
+}
+
 /**
  * Deterministic turn selection: each user request plus that turn's final assistant text.
  * Intermediate assistant progress notes and tool traffic do not consume context slots.
+ * Pure memory-mutation meta-turns (e.g. "remember this" / "delete that clause" -> memory_add/replace/remove)
+ * are omitted so their echoed rule receipts do not hijack subsequent unrelated topic routing.
  */
 export function collectTaskContext(entries: readonly { type?: string; message?: { role?: string; content?: unknown } }[]): TaskContextMessage[] {
-  const turns: Array<{ user: string; assistant?: string }> = [];
+  const rawTurns: Array<{ user: string; assistant?: string; hasMemoryMutation: boolean; hasOtherTool: boolean }> = [];
   for (const entry of entries) {
     const message = entry.type === 'message' ? entry.message : undefined;
     if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue;
+    if (message.role === 'assistant') {
+      const toolInfo = isMemoryMutationOnlyToolCalls(message.content);
+      if (rawTurns.length) {
+        if (toolInfo.hasMemoryMutation) rawTurns[rawTurns.length - 1].hasMemoryMutation = true;
+        if (toolInfo.hasOtherTool) rawTurns[rawTurns.length - 1].hasOtherTool = true;
+      }
+    }
     const text = messageText(message.content);
     if (!text.trim()) continue;
-    if (message.role === 'user') turns.push({ user: text });
-    else if (turns.length) turns[turns.length - 1].assistant = text;
+    if (message.role === 'user') rawTurns.push({ user: text, hasMemoryMutation: false, hasOtherTool: false });
+    else if (rawTurns.length) rawTurns[rawTurns.length - 1].assistant = text;
   }
+  const turns = rawTurns.filter(turn => !(turn.hasMemoryMutation && !turn.hasOtherTool));
   const recent = turns.slice(-MAX_TURNS);
   const messages: TaskContextMessage[] = turns.length > MAX_TURNS ? [{ role: 'user', text: turns[0].user, anchor: true }] : [];
   for (const turn of recent) {

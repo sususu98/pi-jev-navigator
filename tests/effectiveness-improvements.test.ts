@@ -9,6 +9,8 @@ import { JevClient } from '../src/jev/client.ts';
 import { JevPrompter } from '../src/jev/prompter.ts';
 import { JevDualPipeline } from '../src/jev/pipeline.ts';
 import { collectLoadedSkillPaths, computeSkillOutcome, normalizeSkillPath } from '../src/skills/loaded-skills.ts';
+import { collectLoadedMemoryRules, normalizeMemoryRule } from '../src/memory/loaded-memories.ts';
+import { DatabaseSync } from 'node:sqlite';
 import type { DispatchDecision, JevNavigatorConfig, SkillSummary } from '../src/types.ts';
 
 function tempDir(): string {
@@ -20,6 +22,7 @@ describe('effectiveness improvements: caps, budgets, skill dedup, and outcome te
     expect(DEFAULT_CONFIG.timeoutMs).toBe(1500);
     expect(DEFAULT_CONFIG.embeddingTimeoutMs).toBe(300);
     expect(DEFAULT_CONFIG.skipLoadedSkills).toBe(true);
+    expect(DEFAULT_CONFIG.skipLoadedMemories).toBe(true);
     expect((DEFAULT_CONFIG as any).routingBudgetMs).toBeUndefined();
 
     const home = tempDir();
@@ -579,6 +582,186 @@ describe('effectiveness improvements: caps, budgets, skill dedup, and outcome te
       expect(outcome.unrecommendedReads).toEqual([]);
 
       fs.rmSync(workspace, { recursive: true, force: true });
+    });
+  });
+  describe('skipLoadedMemories', () => {
+    it('collectLoadedMemoryRules extracts active post-compaction tail guards and successful memory_add/memory_replace rules', () => {
+      const ruleBeforeCompaction = '旧上下文记忆：在 compaction 之前注入的规则';
+      const ruleInTail1 = '本地与上游多模态/音频支持边界：\n   - 视觉 vs 音频：Spark 原生支持视觉图片\n   - ASR 与 TTS：推荐 gemini-3.8-flash';
+      const ruleInTail2 = '音频与验证码转写规范：音频转写文字（ASR）直接读取源文件转 Base64';
+      const ruleAdded = '音频长对话处理范式：严禁用 ffmpeg 转码或分段切分，直接读取源文件转 Base64';
+      const ruleFailedReplace = '这条失败的 memory_replace 不应当被视为已加载';
+
+      const branch = [
+        { id: 'u0', type: 'message', message: { role: 'user', content: 'earlier prompt' } },
+        {
+          id: 't0',
+          type: 'custom',
+          customType: 'jev-navigation-tail-v1',
+          data: {
+            userEntryId: 'u0',
+            guidance: `\n\n---\n[System One Navigation Context | Powered by TypeSafe Jev]\n• Active Memory Guard:\n  [memory] ${ruleBeforeCompaction}\n[Hermes scope=global; created=2026-08-05; last=2026-11-10]\n---`,
+          },
+        },
+        { id: 'comp1', type: 'compaction', summary: 'Compacted earlier turns' },
+        { id: 'u1', type: 'message', message: { role: 'user', content: 'turn 1 after compaction' } },
+        {
+          id: 't1',
+          type: 'custom',
+          customType: 'jev-navigation-tail-v1',
+          data: {
+            userEntryId: 'u1',
+            guidance: [
+              '',
+              '---',
+              '[System One Navigation Context | Powered by TypeSafe Jev]',
+              '• Active Memory Guard:',
+              `  [memory] ${ruleInTail1}`,
+              '[Hermes scope=global; created=2026-08-05; last=2026-11-10]',
+              `  [memory] ${ruleInTail2}`,
+              '[Hermes scope=global; created=2026-08-05; last=2026-11-10]',
+              '---',
+            ].join('\n'),
+          },
+        },
+        {
+          id: 'a1',
+          type: 'message',
+          message: {
+            role: 'assistant',
+            content: [
+              {
+                type: 'toolCall',
+                id: 'call_fail',
+                name: 'codemode',
+                arguments: {
+                  code: `await tools.memory_replace({ target: "failure", old_text: "old", content: ${JSON.stringify(ruleFailedReplace)} });`,
+                },
+              },
+            ],
+          },
+        },
+        {
+          id: 'tr1',
+          type: 'message',
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call_fail',
+            isError: false,
+            content: 'Script failed\nError: {"success":false,"error":"Refusing replace"}',
+          },
+        },
+        {
+          id: 'a2',
+          type: 'message',
+          message: {
+            role: 'assistant',
+            content: [
+              {
+                type: 'toolCall',
+                id: 'call_ok',
+                name: 'codemode',
+                arguments: {
+                  code: `await tools.memory_add({ target: "failure", category: "convention", content: ${JSON.stringify(ruleAdded)} });`,
+                },
+              },
+            ],
+          },
+        },
+        {
+          id: 'tr2',
+          type: 'message',
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call_ok',
+            isError: false,
+            content: '{"success":true,"target":"failure","message":"Failure memory saved: convention"}',
+          },
+        },
+      ];
+
+      const loaded = collectLoadedMemoryRules(branch);
+      expect(loaded.has(normalizeMemoryRule(ruleBeforeCompaction))).toBe(false);
+      expect(loaded.has(normalizeMemoryRule(ruleInTail1))).toBe(true);
+      expect(loaded.has(normalizeMemoryRule(ruleInTail2))).toBe(true);
+      expect(loaded.has(normalizeMemoryRule(ruleFailedReplace))).toBe(false);
+      expect(loaded.has(normalizeMemoryRule(`[convention] ${ruleAdded} — Failed: 切分音频导致误判`))).toBe(true);
+    });
+
+    it('filters out already-loaded memories in HermesMemoryRetriever and JevNavigator when skipLoadedMemories is true', async () => {
+      const home = tempDir();
+      const proj = tempDir();
+      fs.mkdirSync(path.join(home, '.pi', 'agent', 'secrets'), { recursive: true });
+      fs.writeFileSync(path.join(home, '.pi', 'agent', 'secrets', 'jev.key'), 'test-key', { mode: 0o600 });
+
+      const memDir = path.join(home, '.pi', 'agent', 'pi-hermes-memory');
+      fs.mkdirSync(memDir, { recursive: true });
+      const dbFile = path.join(memDir, 'sessions.db');
+      const db = new DatabaseSync(dbFile);
+      db.exec(`
+        CREATE TABLE memories (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project TEXT,
+          target TEXT NOT NULL,
+          category TEXT,
+          content TEXT NOT NULL,
+          created TEXT NOT NULL,
+          last_referenced TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE memory_fts USING fts5(content, content='memories', content_rowid='id', tokenize='trigram');
+      `);
+      const rule1 = '音频转写规范：gemini-3.8-flash 必须使用 inline_data 一次性传入完整音频';
+      const rule2 = '多模态边界：gemini-3.8-flash 支持音频转写，glm-5.3-flash-unc 仅支持视觉图片';
+      db.prepare('INSERT INTO memories (id, project, target, category, content, created, last_referenced) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(101, null, 'memory', null, rule1, '2026-08-05', '2026-11-10');
+      db.prepare('INSERT INTO memories (id, project, target, category, content, created, last_referenced) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(102, null, 'memory', null, rule2, '2026-08-05', '2026-11-10');
+      db.exec("INSERT INTO memory_fts(memory_fts) VALUES('rebuild')");
+      db.close();
+
+      let seenMemoryIds: string[] = [];
+      const mockTransport = async (_url: any, init: any) => {
+        const body = JSON.parse(init.body);
+        const questions = body.questions || {};
+        seenMemoryIds = Object.keys(questions)
+          .filter((k) => k.startsWith('q5_memory_'))
+          .map((k) => questions[k].instructions?.candidate?.id);
+        const answers: Record<string, any> = {};
+        for (const [k, q] of Object.entries(questions) as [string, any][]) {
+          if (q.type === 'noul') answers[k] = { type: 'noul', noul: 0.91 };
+          else if (q.type === 'choice') answers[k] = { type: 'choice', choice: 'none_or_new', confidence: 1, probabilities: { none_or_new: 1 } };
+        }
+        return new Response(JSON.stringify({
+          model: 'jev-1.13.0',
+          answers,
+          usage: { input_tokens: 120, output_tokens: 40 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+
+      const nav = new JevNavigator(proj, { skipLoadedMemories: true, enableSkills: false, enableSubsystems: false }, home, mockTransport as any);
+      const decision = await nav.evaluatePrompt('使用 gemini-3.8-flash 进行音频转写', [], undefined, {
+        loadedMemoryRules: new Set([normalizeMemoryRule(rule1)]),
+      });
+
+      expect(decision).toBeDefined();
+      expect(seenMemoryIds).toEqual(['hermes_102']);
+      expect(decision?.activatedMemoryGuards?.map((m) => m.id)).toEqual(['hermes_102']);
+      expect(decision?.memoryRetrieval?.skippedLoaded).toBe(1);
+
+      const logDir = path.join(home, '.pi', 'agent', 'jev-sessions');
+      const files = fs.readdirSync(logDir, { recursive: true }).filter((f) => String(f).endsWith('.jsonl')) as string[];
+      const rec = JSON.parse(fs.readFileSync(path.join(logDir, files[0]), 'utf8').trim().split('\n').pop()!);
+      expect(rec.memories_skipped_loaded).toBe(1);
+
+      const navNoSkip = new JevNavigator(proj, { skipLoadedMemories: false, enableSkills: false, enableSubsystems: false }, home, mockTransport as any);
+      const decision2 = await navNoSkip.evaluatePrompt('使用 gemini-3.8-flash 进行音频转写', [], undefined, {
+        loadedMemoryRules: new Set([normalizeMemoryRule(rule1)]),
+      });
+      expect(decision2).toBeDefined();
+      expect(seenMemoryIds.sort()).toEqual(['hermes_101', 'hermes_102']);
+
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(proj, { recursive: true, force: true });
     });
   });
 });

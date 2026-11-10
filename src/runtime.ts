@@ -9,6 +9,7 @@ import { NavigationTailLedger, navigationMessageKey, type CurrentTail } from './
 import { SessionSkillPolicy } from './injector/skill-policy.js';
 import { collectBranchFileSignals, collectTaskContext } from './memory/task-context.js';
 import { collectLoadedSkillPaths, computeSkillOutcome } from './skills/loaded-skills.js';
+import { collectLoadedMemoryRules } from './memory/loaded-memories.js';
 
 /** Request-local transformations only; never rewrite provider payloads or persisted transcripts. */
 export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: string) => JevNavigator): void {
@@ -98,6 +99,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
     const sessionId = ctx.sessionManager?.getSessionId?.();
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
     const loadedSkillPaths = collectLoadedSkillPaths(branch, ctx.cwd);
+    const loadedMemoryRules = collectLoadedMemoryRules(branch);
     const recentContext = collectTaskContext(branch);
     const branchFiles = collectBranchFileSignals(branch, ctx.cwd);
 
@@ -106,7 +108,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
         const decision = await nav.evaluatePrompt(event.text, [], {
           sessionFile,
           sessionId,
-        }, { signal: ctx.signal, recentContext, loadedSkillPaths, branchFiles });
+        }, { signal: ctx.signal, recentContext, loadedSkillPaths, loadedMemoryRules, branchFiles });
         if (!decision || decision.bypassed) return undefined;
         const guidance = new TailInjector().formatTailGuidance(decision);
         const stats = [formatRoutingStats(decision)];
@@ -160,6 +162,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
       const sessionId = ctx.sessionManager?.getSessionId?.();
       const branch = ctx.sessionManager?.getBranch?.() ?? [];
       const loadedSkillPaths = collectLoadedSkillPaths(branch, ctx.cwd);
+      const loadedMemoryRules = collectLoadedMemoryRules(branch);
       const recentContext = collectTaskContext(branch);
       const branchFiles = collectBranchFileSignals(branch, ctx.cwd);
 
@@ -173,7 +176,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
           const decision = await nav.evaluatePrompt(event.prompt, [], {
             sessionFile,
             sessionId,
-          }, { skills, signal: ctx.signal, recentContext, loadedSkillPaths, branchFiles });
+          }, { skills, signal: ctx.signal, recentContext, loadedSkillPaths, loadedMemoryRules, branchFiles });
           if (runs.get(key) !== run || ctx.signal?.aborted || !decision || decision.bypassed) return;
           run.decision = decision;
           run.decisionTs = decision.decisionTs ?? run.decisionTs;

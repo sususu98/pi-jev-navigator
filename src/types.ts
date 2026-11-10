@@ -104,6 +104,7 @@ export interface MemoryRetrievalStats {
   source: 'hermes-sqlite';
   status: 'ready' | 'empty' | 'disabled' | 'unavailable' | 'unsupported' | 'cancelled';
   eligible: number; retrieved: number; candidates: number; selected: number;
+  skippedLoaded?: number;
   latencyMs: number; estimatedTokens: number; queries: number; budgetLimited: boolean;
   /** Ordered manifest: q5_memory_<index> maps to this stable Hermes ID. */
   candidateIds?: string[];
@@ -196,6 +197,8 @@ export interface JevNavigatorConfig {
   routingBudgetMs?: number;
   /** Whether to skip recommending skills already read in the active context (default true). */
   skipLoadedSkills?: boolean;
+  /** Whether to skip memory guards already injected or written in the active context (default true). */
+  skipLoadedMemories?: boolean;
   /** @deprecated Use memoryCandidateLimit for retrieval and maxInjectedMemoryGuards for output. */
   maxMemoryGuards?: number;
   /** Maximum Jev-selected constraints appended to the user prompt. */

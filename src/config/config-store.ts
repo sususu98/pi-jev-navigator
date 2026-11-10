@@ -35,6 +35,7 @@ export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFi
   executionMode: 'auto',
   timeoutMs: 1500,
   skipLoadedSkills: true,
+  skipLoadedMemories: true,
   maxMemoryGuards: 80, // legacy configuration only; never a routing candidate cutoff
   maxInjectedMemoryGuards: 3,
   maxInjectedSkills: 3,
@@ -68,7 +69,7 @@ const DEPRECATED_KEYWORD_DIAGNOSTIC = '⚠️ Gemini keyword expansion was remov
 const CONFIG_KEYS = new Set<keyof JevNavigatorConfig>([
   'headers', 'perRequestContext', 'perQuestionContext', 'contextSafetyFactor', 'maxChoiceOptions',
   'apiKey', 'keyFilePath', 'endpoint', 'baseUrl', 'model', 'enableTailInjection', 'enableSubsystems',
-  'enableSkills', 'enableMemories', 'executionMode', 'timeoutMs', 'routingBudgetMs', 'skipLoadedSkills',
+  'enableSkills', 'enableMemories', 'executionMode', 'timeoutMs', 'routingBudgetMs', 'skipLoadedSkills', 'skipLoadedMemories',
   'maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'skillApplicabilityThreshold', 'memoryApplicabilityThreshold', 'memoryCandidateLimit', 'memoryCandidateTokens',
   'enableVectorRecall', 'embeddingEndpoint', 'embeddingKeyFile', 'embeddingModel', 'embeddingDims', 'embeddingTimeoutMs', 'vectorCandidateLimit',
   'cacheTtlDays', 'logDecisions', 'ignoreDirs', 'maxFilesIndexed', 'maxScanDepth',
@@ -118,7 +119,7 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
       : key === 'apiKey' || key === 'keyFilePath' || key === 'endpoint' || key === 'model'
           || key === 'embeddingEndpoint' || key === 'embeddingKeyFile' || key === 'embeddingModel'
         ? typeof rawValue === 'string' && rawValue.length > 0
-        : ['enableTailInjection', 'enableSubsystems', 'enableSkills', 'enableMemories', 'logDecisions', 'enableVectorRecall', 'skipLoadedSkills'].includes(key)
+        : ['enableTailInjection', 'enableSubsystems', 'enableSkills', 'enableMemories', 'logDecisions', 'enableVectorRecall', 'skipLoadedSkills', 'skipLoadedMemories'].includes(key)
           ? typeof rawValue === 'boolean'
           : key === 'ignoreDirs'
             ? Array.isArray(rawValue) && rawValue.every((item) => typeof item === 'string')
