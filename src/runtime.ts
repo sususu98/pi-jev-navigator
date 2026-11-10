@@ -257,10 +257,10 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
         if (matchIdx >= 0) {
           const item = steeringList.splice(matchIdx, 1)[0];
           const evaluated = await item.promise;
-          if (evaluated?.guidance) {
+          if (evaluated?.decision && !evaluated.decision.bypassed) {
             const steeringRun: Run = { ...evaluated, userKey: navigationMessageKey(msg) };
             currentTails.push({
-              index: i, guidance: evaluated.guidance,
+              index: i, guidance: evaluated.guidance ?? '',
               bind: id => { steeringRun.userEntryId = id; },
             });
             activeSteeringRuns.push({ run: steeringRun, index: i });

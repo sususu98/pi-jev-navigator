@@ -217,7 +217,7 @@ describe('Jev candidate mapping and pipeline', () => {
     let cancelled = false;
     const transport = (async (_url, init) => {
       const body = JSON.parse(String(init?.body));
-      if (body.questions.q3_safety_guard) return new Response('error', { status: 500 });
+      if (body.questions.q5_memory_0 || body.questions.q3_safety_guard) return new Response('error', { status: 500 });
       return await new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => { cancelled = true; reject(new Error('cancelled')); }, { once: true });
       });

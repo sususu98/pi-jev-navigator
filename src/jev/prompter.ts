@@ -127,11 +127,13 @@ export class JevPrompter {
           },
         } : {}),
         ...buildSkillQuestions(skills, this.homeDir),
-        q3_safety_guard: {
-          type: 'choice',
-          instructions: 'Given the potential risks in `user_task`, which rule in the criteria must be strictly enforced?',
-          criteria: ruleCriteria,
-        },
+        ...(safetyRules.length > 0 || (allDirs.length === 0 && skills.length === 0 && memories.length === 0) ? {
+          q3_safety_guard: {
+            type: 'choice' as const,
+            instructions: 'Given the potential risks in `user_task`, which rule in the criteria must be strictly enforced?',
+            criteria: ruleCriteria,
+          },
+        } : {}),
         ...buildMemoryQuestions(memories),
       },
     };
@@ -171,8 +173,10 @@ export class JevPrompter {
     };
     const q1 = answers.q1_target_subsystem;
     if (q1?.type === 'choice') {
-      decision.targetSubsystems = selectedKeys(q1, Object.keys(dirCriteriaMap), 'none_or_new', 0.25)
-        .map((key) => dirCriteriaMap[key]);
+      const keys = selectedKeys(q1, Object.keys(dirCriteriaMap), 'none_or_new', 0.25);
+      if ((q1.confidence ?? 1) >= 0.35) {
+        decision.targetSubsystems = keys.map((key) => dirCriteriaMap[key]);
+      }
       decision.confidence = q1.confidence;
     }
     const q1Files = answers.q1_target_files;
@@ -182,16 +186,18 @@ export class JevPrompter {
         const probs = q1Files.probabilities || {};
         const topProb = probs[q1Files.choice] ?? q1Files.confidence ?? 1;
         const noneProb = probs.none_or_new ?? 0;
-        const threshold = Math.min(0.25, Math.max(0.02, topProb * 0.25));
-        const fileKeys = [
-          q1Files.choice,
-          ...Object.entries(probs)
-            .filter(([key, p]) => key !== q1Files.choice && key !== 'none_or_new' && p >= threshold && p > noneProb)
-            .sort((a, b) => b[1] - a[1])
-            .map(([key]) => key),
-        ].slice(0, 5);
-        decision.targetFiles = fileKeys.map((key) => fileCriteriaMap[key]).filter(Boolean);
-        decision.confidence = q1Files.confidence;
+        if (topProb >= 0.20 && topProb > noneProb) {
+          const threshold = Math.min(0.22, Math.max(0.10, topProb * 0.30));
+          const fileKeys = [
+            q1Files.choice,
+            ...Object.entries(probs)
+              .filter(([key, p]) => key !== q1Files.choice && key !== 'none_or_new' && p >= threshold && p > noneProb)
+              .sort((a, b) => b[1] - a[1])
+              .map(([key]) => key),
+          ].slice(0, 5);
+          decision.targetFiles = fileKeys.map((key) => fileCriteriaMap[key]).filter(Boolean);
+          decision.confidence = q1Files.confidence;
+        }
       }
     }
     const selectApplicable = <T>(candidates: T[], prefix: string, threshold: number, limit: number,

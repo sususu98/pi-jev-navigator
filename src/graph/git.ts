@@ -10,10 +10,75 @@ export interface GitContext {
   branch?: string;
 }
 
+function readGitBranch(gitDir: string): string | undefined {
+  try {
+    const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    if (head.startsWith('ref: refs/heads/')) return head.slice('ref: refs/heads/'.length).trim() || undefined;
+  } catch { /* ignore */ }
+  return undefined;
+}
+
+/**
+ * Fast filesystem-first resolution of Git repository and worktree context without spawning git processes.
+ */
+function resolveGitContextFromFs(targetPath: string): GitContext | null {
+  let current = path.resolve(targetPath);
+  for (;;) {
+    const dotGit = path.join(current, '.git');
+    try {
+      const stat = fs.statSync(dotGit);
+      if (stat.isDirectory()) {
+        const worktreeRoot = fs.realpathSync(current);
+        const gitCommonDir = fs.realpathSync(dotGit);
+        const mainRepoRoot = path.basename(gitCommonDir) === '.git' ? path.dirname(gitCommonDir) : worktreeRoot;
+        return {
+          worktreeRoot,
+          mainRepoRoot,
+          projectName: path.basename(mainRepoRoot),
+          isWorktree: path.resolve(worktreeRoot) !== path.resolve(mainRepoRoot),
+          branch: readGitBranch(dotGit),
+        };
+      }
+      if (stat.isFile()) {
+        const content = fs.readFileSync(dotGit, 'utf8');
+        const match = /^gitdir:\s*(.+)$/m.exec(content);
+        if (match) {
+          const worktreeRoot = fs.realpathSync(current);
+          const gitDirRaw = match[1].trim();
+          const gitDir = fs.realpathSync(path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(current, gitDirRaw));
+          let commonDir = gitDir;
+          try {
+            const commondirRel = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+            if (commondirRel) {
+              commonDir = fs.realpathSync(path.isAbsolute(commondirRel) ? commondirRel : path.resolve(gitDir, commondirRel));
+            }
+          } catch {
+            const parent = path.dirname(gitDir);
+            if (path.basename(parent) === 'worktrees') commonDir = path.dirname(parent);
+          }
+          const mainRepoRoot = path.basename(commonDir) === '.git' ? path.dirname(commonDir) : worktreeRoot;
+          return {
+            worktreeRoot,
+            mainRepoRoot,
+            projectName: path.basename(mainRepoRoot),
+            isWorktree: path.resolve(worktreeRoot) !== path.resolve(mainRepoRoot),
+            branch: readGitBranch(gitDir),
+          };
+        }
+      }
+    } catch { /* continue walking up */ }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
 /**
  * Resolve Git repository context including Worktrees and canonical project root
  */
 export function resolveGitContext(targetPath: string = process.cwd()): GitContext {
+  const fast = resolveGitContextFromFs(targetPath);
+  if (fast) return fast;
   try {
     const worktreeRoot = execSync('git rev-parse --show-toplevel', {
       cwd: targetPath,

@@ -7,6 +7,8 @@ import { resolveGitContext } from '../graph/git.js';
 import { parseJsonc } from '../config/config-store.js';
 import { resolveHermesScope } from '../memory/hermes-scope.js';
 
+const parsedSkillCache = new Map<string, { mtimeMs: number; size: number; summary: SkillSummary | null }>();
+
 export class SkillCollector {
   private readonly homeDir: string;
 
@@ -15,8 +17,13 @@ export class SkillCollector {
   }
 
   /** Parse only YAML frontmatter; the markdown body is deliberately ignored. */
-  private parseSkillFile(filePath: string): SkillSummary | null {
+  private parseSkillFile(filePath: string, stat?: fs.Stats): SkillSummary | null {
     try {
+      const st = stat ?? fs.statSync(filePath);
+      const cached = parsedSkillCache.get(filePath);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        return cached.summary;
+      }
       const content = fs.readFileSync(filePath, 'utf8');
       const match = content.match(/^(?:\uFEFF)?---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/);
       if (!match) return null;
@@ -32,8 +39,13 @@ export class SkillCollector {
       const description = typeof frontmatter.description === 'string'
         ? frontmatter.description
         : '';
-      if (!description) return null;
-      return { name, description, path: filePath };
+      if (!description) {
+        parsedSkillCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, summary: null });
+        return null;
+      }
+      const summary: SkillSummary = { name, description, path: filePath };
+      parsedSkillCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, summary });
+      return summary;
     } catch {
       return null;
     }
@@ -55,7 +67,7 @@ export class SkillCollector {
     return result;
   }
 
-  private collectFromPath(input: string, add: (file: string) => void, visitedDirs: Set<string>, visitedFiles: Set<string>, allowStandalone = true): void {
+  private collectFromPath(input: string, add: (file: string, stat: fs.Stats) => void, visitedDirs: Set<string>, visitedFiles: Set<string>, allowStandalone = true): void {
     let stat: fs.Stats;
     let real: string;
     try {
@@ -67,7 +79,7 @@ export class SkillCollector {
     if (stat.isFile()) {
       if (/\.md$/i.test(real) && !visitedFiles.has(real)) {
         visitedFiles.add(real);
-        add(real);
+        add(real, stat);
       }
       return;
     }
@@ -168,8 +180,8 @@ export class SkillCollector {
 
   private collectPathsWithState(searchDirs: string[], visitedDirs: Set<string>, visitedFiles: Set<string>): SkillSummary[] {
     const skills = new Map<string, SkillSummary>();
-    const add = (file: string) => {
-      const summary = this.parseSkillFile(file);
+    const add = (file: string, stat: fs.Stats) => {
+      const summary = this.parseSkillFile(file, stat);
       if (summary && !skills.has(summary.name)) skills.set(summary.name, summary);
     };
     for (const dir of searchDirs) this.collectFromPath(dir, add, visitedDirs, visitedFiles);
