@@ -236,7 +236,7 @@ describe('Pi lifecycle integration', () => {
 
   it('displays the exact injected tail once, with full memory and SOP paths, and separate telemetry', async () => {
     const routed: DispatchDecision = {
-      ...decision(), riskScore: 0.62, inputTokens: 8500,
+      ...decision(), inputTokens: 8500,
       activatedSkills: [
         { name: 'fixture', description: 'Fixture procedure', path: '/skills/fixture/SKILL.md' },
         { name: 'verify-fixture', description: 'Fixture verification', path: '/skills/verify-fixture/SKILL.md' },

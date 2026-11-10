@@ -129,6 +129,7 @@ Project-local secret-file auto-discovery is intentionally disabled. `/jev-config
   "perRequestContext": 64000, // server limit: state + all questions
   "perQuestionContext": 32000, // server limit: state + longest single question
   "contextSafetyFactor": 0.875, // (0, 1]; planning budgets = floor(limit * factor)
+  "maxChoiceOptions": 255, // max options per choice question (e.g. 2048 for self-hosted clef-flash)
 
   "enableTailInjection": true,
   "enableSubsystems": true,

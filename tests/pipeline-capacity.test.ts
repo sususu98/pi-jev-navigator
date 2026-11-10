@@ -91,7 +91,6 @@ describe('bounded Jev tracks and independent catalog routing', () => {
     expect(a.questions.q5_memory_0).toBeUndefined();
     expect(a.state.codebase_trie_map).toBe(inputs.dsl);
     expect(b.state.codebase_trie_map).toBeUndefined();
-    expect(b.questions.q4_complexity_risk).toBeUndefined();
     expect(a.state.user_task).toBe('task');
     expect(b.state.user_task).toBe('task');
     expect(formatRoutingStats(decision!)).toContain('Track B (Skills + Mem)');

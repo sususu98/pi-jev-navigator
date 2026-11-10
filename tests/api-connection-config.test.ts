@@ -51,7 +51,7 @@ describe('JSONC API connection configuration', () => {
       }) as typeof fetch;
       const nav = new JevNavigator(root, {}, home, transport);
       expect(JSON.stringify(nav.getConfigForDisplay())).not.toContain('JSONC_PRIVATE_KEY');
-      expect((nav as any).client.getCapacityLimits()).toEqual({ maxRequestTokens: 229250, maxWindowTokens: 229250 });
+      expect((nav as any).client.getCapacityLimits()).toEqual({ maxRequestTokens: 229250, maxWindowTokens: 229250, maxChoiceOptions: 255 });
       await (nav as any).client.evaluate({ state: { user_task: 'x'.repeat(100000) }, questions: {} });
       expect(calls).toBe(1);
     } finally { fs.rmSync(temporary, { recursive: true, force: true }); }

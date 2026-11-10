@@ -27,6 +27,7 @@ export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFi
   perRequestContext: 64000,
   perQuestionContext: 32000,
   contextSafetyFactor: 0.875,
+  maxChoiceOptions: 255,
   enableTailInjection: true,
   enableSubsystems: true,
   enableSkills: true,
@@ -65,7 +66,7 @@ const PROTECTED_PROJECT_KEYS = new Set<keyof JevNavigatorConfig>(['headers', 'en
 const DEPRECATED_KEYWORD_KEYS = new Set(['enableKeywordExpansion', 'keywordModel', 'keywordTimeoutMs']);
 const DEPRECATED_KEYWORD_DIAGNOSTIC = '⚠️ Gemini keyword expansion was removed; enableKeywordExpansion/keywordModel/keywordTimeoutMs are ignored.';
 const CONFIG_KEYS = new Set<keyof JevNavigatorConfig>([
-  'headers', 'perRequestContext', 'perQuestionContext', 'contextSafetyFactor',
+  'headers', 'perRequestContext', 'perQuestionContext', 'contextSafetyFactor', 'maxChoiceOptions',
   'apiKey', 'keyFilePath', 'endpoint', 'baseUrl', 'model', 'enableTailInjection', 'enableSubsystems',
   'enableSkills', 'enableMemories', 'executionMode', 'timeoutMs', 'routingBudgetMs', 'skipLoadedSkills',
   'maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'skillApplicabilityThreshold', 'memoryApplicabilityThreshold', 'memoryCandidateLimit', 'memoryCandidateTokens',
@@ -125,7 +126,7 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
               (key === 'contextSafetyFactor' ? rawValue > 0 && rawValue <= 1
                 : key === 'skillApplicabilityThreshold' || key === 'memoryApplicabilityThreshold'
                 ? rawValue > 0.5 && rawValue <= 1
-                : (key === 'timeoutMs' || key === 'embeddingTimeoutMs' || key === 'embeddingDims' || key === 'routingBudgetMs' || key === 'perRequestContext' || key === 'perQuestionContext') ? Number.isSafeInteger(rawValue) && rawValue > 0
+                : (key === 'timeoutMs' || key === 'embeddingTimeoutMs' || key === 'embeddingDims' || key === 'routingBudgetMs' || key === 'perRequestContext' || key === 'perQuestionContext' || key === 'maxChoiceOptions') ? Number.isSafeInteger(rawValue) && rawValue > 0
                 : ['maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'memoryCandidateLimit', 'memoryCandidateTokens', 'vectorCandidateLimit'].includes(key) ? Number.isSafeInteger(rawValue) && rawValue >= 0
                   : rawValue >= 0);
     if (!valid) {

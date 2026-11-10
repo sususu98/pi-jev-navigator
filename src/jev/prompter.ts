@@ -95,18 +95,6 @@ export class JevPrompter {
           instructions: 'Given the potential risks in `user_task`, which rule in the criteria must be strictly enforced?',
           criteria: ruleCriteria,
         },
-        q4_complexity_risk: {
-          type: 'score',
-          instructions: trieDsl
-            ? 'Given the implementation scope across `codebase_trie_map`, what is the regression and blast radius risk of `user_task`?'
-            : 'What is the regression and blast radius risk of `user_task`?',
-          criteria: [
-            '0: Purely informational query, documentation read, or cosmetic text edit',
-            '1: Localized change contained within a single isolated file with existing test coverage',
-            '2: Multi-module or cross-protocol change with upstream 400/403 or network regression risk',
-            '3: High-risk architectural change, database schema migration, or breaking API modification',
-          ],
-        },
         ...buildMemoryQuestions(memories),
       },
     };
@@ -186,11 +174,6 @@ export class JevPrompter {
     const q3 = answers.q3_safety_guard || answers.q4_safety_guard;
     if (q3?.type === 'choice') {
       decision.safetyRules = selectedKeys(q3, Object.keys(ruleMap), 'standard_safe', 0.3).map((key) => ruleMap[key]);
-    }
-    const q4 = answers.q4_complexity_risk || answers.q5_complexity_risk;
-    if (q4?.type === 'score') {
-      if (!Number.isFinite(q4.score) || q4.score < 0 || q4.score > 3) throw new Error('Invalid Jev risk score');
-      decision.riskScore = q4.score;
     }
     const guards = selectApplicable(memories, 'q5_memory_', memoryApplicabilityThreshold,
       maxInjectedMemoryGuards, memory => memory.id);

@@ -88,7 +88,6 @@ describe('pi-jev-navigator core test suite', () => {
       targetSubsystems: ['internal/signature', 'internal/translator'],
       activatedSkill: 'cpa-signature-catalog-and-collection',
       safetyRules: ['rule_no_translator', 'rule_fast_compile'],
-      riskScore: 2.0,
       latencyMs: 520.5,
       inputTokens: 21000,
     };
@@ -99,7 +98,7 @@ describe('pi-jev-navigator core test suite', () => {
     expect(guidance).toContain('internal/signature, internal/translator');
     expect(guidance).toContain('cpa-signature-catalog-and-collection');
     expect(guidance).toContain('rule_no_translator; rule_fast_compile');
-    expect(guidance).toContain('Architecture Risk Level: 2 (High)');
+    expect(guidance).not.toContain('Architecture Risk Level');
     expect(guidance).not.toContain('520.5ms');
   });
 
@@ -145,11 +144,6 @@ describe('pi-jev-navigator core test suite', () => {
         confidence: 0.9,
         probabilities: { rule_0: 0.9, standard_safe: 0.1 },
       },
-      q4_complexity_risk: {
-        type: 'score',
-        score: 2.0,
-        confidence: 0.95,
-      },
     };
 
     const decision = prompter.parseAnswers(mockAnswers, mockSkills, dirCriteriaMap, 450, 18000, [], ['rule_no_translator']);
@@ -159,7 +153,6 @@ describe('pi-jev-navigator core test suite', () => {
     expect(decision.targetSubsystems).toContain('internal/signature');
     expect(decision.targetSubsystems).toContain('internal/translator');
     expect(decision.activatedSkill).toBe('claude-sig');
-    expect(decision.riskScore).toBe(2.0);
   });
 
   it('should handle TTL cache operations with expiration', () => {
@@ -215,7 +208,6 @@ The following skills provide specialized instructions for specific tasks.
         summary: '当用户要求看配置时直接读取配置文件本身，严禁盲查源码',
         rule: '直接读取 config.yaml 或 mounted secrets',
       },
-      riskScore: 0.15,
       latencyMs: 500,
       inputTokens: 25000,
     });

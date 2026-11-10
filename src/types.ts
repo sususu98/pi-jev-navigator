@@ -132,7 +132,6 @@ export interface DispatchDecision {
   activatedMemoryGuard?: MemoryGuard | null;
   activatedMemoryGuards?: MemoryGuard[];
   safetyRules?: string[];
-  riskScore?: number;
   confidence?: number;
   rawAnswers?: Record<string, JevAnswer>;
   latencyMs?: number;
@@ -185,6 +184,8 @@ export interface JevNavigatorConfig {
   perQuestionContext?: number;
   /** Planning headroom multiplier, finite in (0, 1] (default 0.875). */
   contextSafetyFactor?: number;
+  /** Maximum options per choice question (default 255; e.g. 2048 for self-hosted clef-flash). */
+  maxChoiceOptions?: number;
   enableTailInjection?: boolean;
   enableSubsystems?: boolean;
   enableSkills?: boolean;

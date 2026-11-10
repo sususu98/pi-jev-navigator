@@ -344,7 +344,7 @@ export class JevNavigator {
       activated_skills: decision.activatedSkills ?? (decision.activatedSkill
         ? [{ name: decision.activatedSkill, path: decision.activatedSkillPath }] : []),
       activated_memory_guard: guards[0] ?? null, activated_memory_guards: guards,
-      risk_score: decision.riskScore, confidence: decision.confidence, raw_answers: decision.rawAnswers,
+      confidence: decision.confidence, raw_answers: decision.rawAnswers,
     }, sessionMeta);
   }
 
@@ -493,7 +493,6 @@ export default function registerJevNavigatorExtension(
           `• Skills: ${(decision.activatedSkills === undefined ? decision.activatedSkill
             : decision.activatedSkills.map(skill => `${skill.name} (${JSON.stringify(skill.path)})`).join(', ')) || 'None'}`,
           `• Safety: ${decision.safetyRules?.join('; ') || 'Standard'}`,
-          `• Risk: ${decision.riskScore ?? 0}`,
           `• Stats: ${formatRoutingStats(decision)}`,
         ].join('\n'), 'info');
       } finally { ctx.ui.setWorkingMessage(); }

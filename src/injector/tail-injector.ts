@@ -36,11 +36,6 @@ export class TailInjector {
       }
     }
 
-    if (decision.riskScore !== undefined) {
-      const riskText = decision.riskScore >= 2 ? 'High' : decision.riskScore >= 1 ? 'Moderate' : 'Low';
-      lines.push(`• Architecture Risk Level: ${decision.riskScore} (${riskText})`);
-    }
-
     lines.push('---');
     return lines.join('\n');
   }

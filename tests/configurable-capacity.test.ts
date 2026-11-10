@@ -15,11 +15,11 @@ const inputs = { userPrompt: 'task', dsl: '[src]\n a.ts->A', estimatedTokens: 1,
 
 describe('configurable Jev context capacity and HTTP options', () => {
   it('retains defaults, applies safety factor and rejects invalid direct limits', () => {
-    expect(resolveCapacityLimits()).toEqual({ maxRequestTokens: 56000, maxWindowTokens: 28000 });
-    expect(resolveCapacityLimits(longConfig)).toEqual({ maxRequestTokens: 229250, maxWindowTokens: 229250 });
-    expect(resolveCapacityLimits({ perRequestContext: 10000, perQuestionContext: 8000, contextSafetyFactor: 0.9 }))
-      .toEqual({ maxRequestTokens: 9000, maxWindowTokens: 7200 });
-    for (const config of [{ perRequestContext: 0 }, { perQuestionContext: 1.5 }, { contextSafetyFactor: 1.1 }, { contextSafetyFactor: NaN }]) {
+    expect(resolveCapacityLimits()).toEqual({ maxRequestTokens: 56000, maxWindowTokens: 28000, maxChoiceOptions: 255 });
+    expect(resolveCapacityLimits(longConfig)).toEqual({ maxRequestTokens: 229250, maxWindowTokens: 229250, maxChoiceOptions: 255 });
+    expect(resolveCapacityLimits({ perRequestContext: 10000, perQuestionContext: 8000, contextSafetyFactor: 0.9, maxChoiceOptions: 2048 }))
+      .toEqual({ maxRequestTokens: 9000, maxWindowTokens: 7200, maxChoiceOptions: 2048 });
+    for (const config of [{ perRequestContext: 0 }, { perQuestionContext: 1.5 }, { contextSafetyFactor: 1.1 }, { contextSafetyFactor: NaN }, { maxChoiceOptions: 0 }, { maxChoiceOptions: 1.5 }]) {
       expect(() => resolveCapacityLimits(config)).toThrow('Invalid Jev context');
     }
   });
@@ -93,5 +93,35 @@ describe('configurable Jev context capacity and HTTP options', () => {
     for (const batch of [...catalog, ...overview]) expect(fitsRequest(batch, 'test', limits)).toBe(true);
     expect(fitsRequest({ state: { user_task: 'task' }, questions: { q: { type: 'choice', instructions: 'choose',
       criteria: Object.fromEntries(Array.from({ length: 256 }, (_, i) => [`c${i}`, 'choice'])) } } }, 'test', resolveCapacityLimits(longConfig))).toBe(false);
+    expect(fitsRequest({ state: { user_task: 'task' }, questions: { q: { type: 'choice', instructions: 'choose',
+      criteria: Object.fromEntries(Array.from({ length: 2048 }, (_, i) => [`c${i}`, 'choice'])) } } }, 'test', resolveCapacityLimits({ ...longConfig, maxChoiceOptions: 2048 }))).toBe(true);
+    expect(fitsRequest({ state: { user_task: 'task' }, questions: { q: { type: 'choice', instructions: 'choose',
+      criteria: Object.fromEntries(Array.from({ length: 2049 }, (_, i) => [`c${i}`, 'choice'])) } } }, 'test', resolveCapacityLimits({ ...longConfig, maxChoiceOptions: 2048 }))).toBe(false);
+  });
+
+  it('uses Qwen3.5 / encode_record calibrated estimation for clef-flash models', () => {
+    const limits = resolveCapacityLimits({ perRequestContext: 64000, perQuestionContext: 64000, contextSafetyFactor: 0.95, maxChoiceOptions: 2048 });
+    expect(limits).toEqual({ maxRequestTokens: 60800, maxWindowTokens: 60800, maxChoiceOptions: 2048 });
+
+    // 1. Pure ASCII CodeGraph DSL is ~4.4 bytes/token in Qwen3.5 (previously overestimated by ~48% at 2.85 B/tok)
+    const dslOnly = {
+      state: { user_task: 'refactor router', codebase_trie_map: '[src]\n' + Array.from({ length: 500 }, (_, i) => ` file${i}.ts->ExportedSymbol${i} HelperFunction${i}`).join('\n') },
+      questions: { q1: { type: 'choice' as const, instructions: 'pick target', criteria: { src: 'src', none_or_new: 'none' } } },
+    };
+    const clefDslEst = estimateRequestCapacity(dslOnly, 'clef-flash');
+    const legacyDslEst = estimateRequestCapacity(dslOnly, 'jev-latest');
+    expect(clefDslEst.totalTokens).toBeLessThan(legacyDslEst.totalTokens);
+
+    // 2. Many noul questions without criteria account for encode_record's 81-token per-question template expansion
+    const manySkills = {
+      state: { user_task: '任务测试', skill_policy: 'Judge each skill independently.' },
+      questions: Object.fromEntries(Array.from({ length: 140 }, (_, i) => [`q2_skill_${i}`, {
+        type: 'noul' as const,
+        instructions: { question: 'Apply state.skill_policy.', candidate: { name: `skill-${i}`, description: '简短说明', path: `~/.pi/agent/skills/s-${i}` } },
+      }])),
+    };
+    const clefSkillsEst = estimateRequestCapacity(manySkills, 'clef-flash');
+    const legacySkillsEst = estimateRequestCapacity(manySkills, 'jev-latest');
+    expect(clefSkillsEst.totalTokens).toBeGreaterThan(legacySkillsEst.totalTokens);
   });
 });

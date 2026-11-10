@@ -11,6 +11,7 @@ export type RoutingRequest = Omit<JevSystemOneRequest, 'model'>;
 export interface CapacityLimits {
   maxRequestTokens: number;
   maxWindowTokens: number;
+  maxChoiceOptions?: number;
 }
 
 /** Configured server limits with explicit estimation headroom; no model-name guessing. */
@@ -18,12 +19,14 @@ export function resolveCapacityLimits(config: JevNavigatorConfig = {}): Capacity
   const total = config.perRequestContext ?? 64000;
   const window = config.perQuestionContext ?? 32000;
   const factor = config.contextSafetyFactor ?? 0.875;
+  const maxChoiceOptions = config.maxChoiceOptions ?? MAX_CHOICE_OPTIONS;
   if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(window) || window <= 0 ||
+      !Number.isSafeInteger(maxChoiceOptions) || maxChoiceOptions <= 0 ||
       !Number.isFinite(factor) || factor <= 0 || factor > 1) throw new Error('Invalid Jev context configuration');
-  return { maxRequestTokens: Math.floor(total * factor), maxWindowTokens: Math.floor(window * factor) };
+  return { maxRequestTokens: Math.floor(total * factor), maxWindowTokens: Math.floor(window * factor), maxChoiceOptions };
 }
 
-const DEFAULT_LIMITS: CapacityLimits = { maxRequestTokens: MAX_REQUEST_TOKENS, maxWindowTokens: MAX_WINDOW_TOKENS };
+const DEFAULT_LIMITS: CapacityLimits = { maxRequestTokens: MAX_REQUEST_TOKENS, maxWindowTokens: MAX_WINDOW_TOKENS, maxChoiceOptions: MAX_CHOICE_OPTIONS };
 
 export interface RequestCapacityEstimate {
   totalTokens: number; windowTokens: number; stateTokens: number; longestQuestionTokens: number;
@@ -34,8 +37,81 @@ export interface RequestCapacityEstimate {
  * Official API docs exclude question IDs from inference. Keep model/envelope bytes
  * conservatively, but question-map keys must not cause arbitrary capacity changes.
  */
+// Calibrated against /Users/sususu/models/clef-flash-FP8-Dynamic/tokenizer.json (Qwen3.5 BPE, vocab 248077)
+// and joint_schema_model.py encode_record() across 6,353 Hermes memories, 198 skills, 25 CodeGraph DSLs
+// and 7,589 recorded session telemetry requests.
+const CLEF_ENVELOPE_TOKENS = 61; // <|im_start|>system...STATE:\n (36) + \n\nSCHEMA FIELDS:\n (7) + suffix (18)
+const CLEF_FIELD_BASE_TOKENS = 33; // \nFIELD i\nID:...\nINSTRUCTION: (24) + \nALLOWED OPTIONS:\n (6) + END FIELD\n (3)
+const CLEF_NOUL_DEFAULT_OPTIONS_TOKENS = 48; // 2 default true/false option lines in encode_record()
+const CLEF_OPTION_PREFIX_TOKENS = 6; // "OPTION j: " (5) + "\n" (1)
+const CLEF_ASCII_BYTES_PER_TOKEN = 4.40;
+const CLEF_NON_ASCII_BYTES_PER_TOKEN = 3.12;
+const CLEF_ESCAPED_NEWLINE_TOKEN_WEIGHT = 0.58;
+
+export function isClefModel(model: string): boolean {
+  return model.toLowerCase().includes('clef');
+}
+
+function renderClefValue(value: unknown): string {
+  return typeof value === 'string' ? value : JSON.stringify(value ?? '');
+}
+
+function estimateClefTextTokens(text: string): number {
+  const utf8Bytes = Buffer.byteLength(text, 'utf8');
+  const extraBytes = Math.max(0, utf8Bytes - text.length);
+  const nonAsciiBytes = Math.min(utf8Bytes, extraBytes * 1.5);
+  const asciiBytes = utf8Bytes - nonAsciiBytes;
+  let escapedNewlines = 0;
+  for (let i = 0; (i = text.indexOf('\\n', i)) !== -1; i += 2) escapedNewlines++;
+  return asciiBytes / CLEF_ASCII_BYTES_PER_TOKEN
+    + nonAsciiBytes / CLEF_NON_ASCII_BYTES_PER_TOKEN
+    + escapedNewlines * CLEF_ESCAPED_NEWLINE_TOKEN_WEIGHT;
+}
+
+function estimateClefQuestionTokens(question: JevQuestion): number {
+  const instrText = renderClefValue(question.instructions);
+  let tokens = CLEF_FIELD_BASE_TOKENS + estimateClefTextTokens(instrText);
+  if (question.type === 'noul') {
+    if (!question.criteria) {
+      tokens += CLEF_NOUL_DEFAULT_OPTIONS_TOKENS;
+    } else {
+      for (const key of ['true', 'false'] as const) {
+        tokens += CLEF_OPTION_PREFIX_TOKENS
+          + estimateClefTextTokens(JSON.stringify({ description: question.criteria[key], option_id: key }));
+      }
+    }
+  } else if (question.type === 'choice') {
+    for (const [key, description] of Object.entries(question.criteria)) {
+      tokens += CLEF_OPTION_PREFIX_TOKENS
+        + estimateClefTextTokens(JSON.stringify({ description, option_id: String(key) }));
+    }
+  } else {
+    for (let i = 0; i < question.criteria.length; i++) {
+      tokens += CLEF_OPTION_PREFIX_TOKENS
+        + estimateClefTextTokens(JSON.stringify({ description: question.criteria[i], option_id: String(i) }));
+    }
+  }
+  return tokens;
+}
+
 export function estimateRequestCapacity(request: RoutingRequest, model: string): RequestCapacityEstimate {
   const questions = Object.values(request.questions);
+  const wireBytes = Buffer.byteLength(JSON.stringify({ model, ...request }), 'utf8');
+  if (isClefModel(model)) {
+    const stateTokensRaw = estimateClefTextTokens(renderClefValue(request.state));
+    const envelopeTokens = CLEF_ENVELOPE_TOKENS + stateTokensRaw;
+    const questionTokens = questions.map(estimateClefQuestionTokens);
+    const longest = Math.max(0, ...questionTokens);
+    const total = envelopeTokens + questionTokens.reduce((sum, count) => sum + count, 0);
+    return {
+      totalTokens: Math.ceil(total),
+      windowTokens: Math.ceil(envelopeTokens + longest),
+      stateTokens: Math.ceil(stateTokensRaw),
+      longestQuestionTokens: Math.ceil(longest),
+      wireBytes,
+      questionCount: questions.length,
+    };
+  }
   const stateBytes = Buffer.byteLength(JSON.stringify(request.state), 'utf8');
   const questionBytes = questions.map(question => Buffer.byteLength(JSON.stringify(question), 'utf8'));
   const longest = Math.max(0, ...questionBytes);
@@ -47,7 +123,7 @@ export function estimateRequestCapacity(request: RoutingRequest, model: string):
     windowTokens: Math.ceil((envelopeBytes + longest) / BYTES_PER_TOKEN),
     stateTokens: Math.ceil(stateBytes / BYTES_PER_TOKEN),
     longestQuestionTokens: Math.ceil(longest / BYTES_PER_TOKEN),
-    wireBytes: Buffer.byteLength(JSON.stringify({ model, ...request }), 'utf8'),
+    wireBytes,
     questionCount: questions.length,
   };
 }
@@ -58,12 +134,14 @@ export function estimateRequestTokens(request: RoutingRequest, model: string): n
 
 export function fitsRequest(request: RoutingRequest, model: string, limits: CapacityLimits = DEFAULT_LIMITS): boolean {
   const estimate = estimateRequestCapacity(request, model);
+  const maxChoices = limits.maxChoiceOptions ?? MAX_CHOICE_OPTIONS;
   return estimate.totalTokens <= limits.maxRequestTokens && estimate.windowTokens <= limits.maxWindowTokens &&
-    Object.values(request.questions).every((q) => q.type !== 'choice' || Object.keys(q.criteria).length <= MAX_CHOICE_OPTIONS);
+    Object.values(request.questions).every((q) => q.type !== 'choice' || Object.keys(q.criteria).length <= maxChoices);
 }
 
 export function assertRequestCapacity(request: RoutingRequest, model: string, limits: CapacityLimits = DEFAULT_LIMITS): void {
-  if (!fitsRequest(request, model, limits)) throw new Error(`Jev request exceeds capacity: ${limits.maxRequestTokens / 1000}K total / ${limits.maxWindowTokens / 1000}K state + longest question safe budgets, or 255-choice limit`);
+  const maxChoices = limits.maxChoiceOptions ?? MAX_CHOICE_OPTIONS;
+  if (!fitsRequest(request, model, limits)) throw new Error(`Jev request exceeds capacity: ${limits.maxRequestTokens / 1000}K total / ${limits.maxWindowTokens / 1000}K state + longest question safe budgets, or ${maxChoices}-choice limit`);
 }
 
 /** Split complete independent questions; only the legacy safety choice needs option partitioning. */

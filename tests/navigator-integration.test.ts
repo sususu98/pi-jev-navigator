@@ -172,7 +172,6 @@ describe('JevNavigator integration', () => {
         ],
         activatedMemoryGuards: ['rule-a', 'rule-b'],
         activatedMemoryGuard: 'rule-a',
-        riskScore: 0,
         confidence: 0.99,
         rawAnswers: {},
       };

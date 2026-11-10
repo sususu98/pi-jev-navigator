@@ -113,11 +113,11 @@ export class JevDualPipeline {
       if (parallel) {
         const a: RoutingRequest = {
           state: { user_task: inputs.userPrompt, codebase_trie_map: dsl },
-          questions: { q1_target_subsystem: questions.q1_target_subsystem, q4_complexity_risk: questions.q4_complexity_risk },
+          questions: { q1_target_subsystem: questions.q1_target_subsystem },
         };
         const b: RoutingRequest = {
           state: { user_task: inputs.userPrompt, ...(skills.length ? { skill_policy: SKILL_EVALUATION_POLICY } : {}) },
-          questions: Object.fromEntries(Object.entries(questions).filter(([id]) => id !== 'q1_target_subsystem' && id !== 'q4_complexity_risk')),
+          questions: Object.fromEntries(Object.entries(questions).filter(([id]) => id !== 'q1_target_subsystem')),
         };
         const aBatches = partitionOverview(a, model, limits);
         const bBatches = partitionCatalog(b, model, limits); // preflight both tracks before dispatching either
