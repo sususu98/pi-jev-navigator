@@ -15,6 +15,13 @@ export class TailInjector {
       lines.push(`• Target Subsystem: \`${decision.targetSubsystems.join(', ')}\``);
     }
 
+    if (decision.targetFiles && decision.targetFiles.length > 0) {
+      lines.push(`• Target Files:`);
+      for (const file of decision.targetFiles) {
+        lines.push(`  - ${file}`);
+      }
+    }
+
     const skills = decision.activatedSkills ?? (decision.activatedSkill
       ? [{ name: decision.activatedSkill, path: decision.activatedSkillPath }] : []);
     for (const skill of skills) {

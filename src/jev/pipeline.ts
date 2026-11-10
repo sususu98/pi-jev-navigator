@@ -28,15 +28,33 @@ type Dispatch = (request: RoutingRequest) => Promise<TrackResult>;
 function mergeOverview(results: TrackResult[]): TrackResult {
   const answers: Record<string, JevAnswer> = {};
   const directories = new Set<string>();
+  const files = new Map<string, number>();
   let confidence = 0;
+  let fileConfidence = 0;
   for (const result of results) {
     for (const [id, answer] of Object.entries(result.answers)) {
       if (id === 'q1_target_subsystem' && answer.type === 'choice') {
-        if (answer.choice !== 'none_or_new') directories.add(answer.choice);
-        for (const [key, probability] of Object.entries(answer.probabilities ?? {})) {
-          if (key !== 'none_or_new' && probability >= 0.25) directories.add(key);
+        if (answer.choice !== 'none_or_new') {
+          directories.add(answer.choice);
+          for (const [key, probability] of Object.entries(answer.probabilities ?? {})) {
+            if (key !== 'none_or_new' && probability >= 0.25) directories.add(key);
+          }
         }
         confidence = Math.max(confidence, answer.confidence);
+      } else if (id === 'q1_target_files' && answer.type === 'choice') {
+        if (answer.choice !== 'none_or_new') {
+          const probs = answer.probabilities ?? {};
+          const topProb = probs[answer.choice] ?? answer.confidence ?? 1;
+          const noneProb = probs.none_or_new ?? 0;
+          const threshold = Math.min(0.25, Math.max(0.02, topProb * 0.25));
+          files.set(answer.choice, Math.max(files.get(answer.choice) ?? 0, topProb));
+          for (const [key, probability] of Object.entries(probs)) {
+            if (key !== 'none_or_new' && probability >= threshold && probability > noneProb) {
+              files.set(key, Math.max(files.get(key) ?? 0, probability));
+            }
+          }
+        }
+        fileConfidence = Math.max(fileConfidence, answer.confidence);
       } else if (answer.type !== 'score' || answers[id]?.type !== 'score' || answer.score > answers[id].score) {
         answers[id] = answer;
       }
@@ -47,6 +65,15 @@ function mergeOverview(results: TrackResult[]): TrackResult {
     answers.q1_target_subsystem = {
       type: 'choice', choice: directories.values().next().value ?? 'none_or_new', confidence,
       probabilities: directories.size ? Object.fromEntries([...directories].map((key) => [key, 1])) : { none_or_new: 1 },
+    };
+  }
+  if (results.some((result) => result.answers.q1_target_files)) {
+    const sortedFiles = [...files.entries()].sort((a, b) => b[1] - a[1]);
+    answers.q1_target_files = {
+      type: 'choice',
+      choice: sortedFiles[0]?.[0] ?? 'none_or_new',
+      confidence: fileConfidence,
+      probabilities: sortedFiles.length ? Object.fromEntries(sortedFiles) : { none_or_new: 1 },
     };
   }
   return { answers, tokens: results.reduce((n, result) => n + result.tokens, 0), requests: results.length };
@@ -92,9 +119,12 @@ export class JevDualPipeline {
       const skills = config.enableSkills !== false ? inputs.skills : [];
       const memories = config.enableMemories !== false ? inputs.memories : [];
       const dsl = config.enableSubsystems !== false ? inputs.dsl : '';
-      const { questions, dirCriteriaMap } = this.prompter.buildQuestions(dsl, skills, inputs.safetyRules, memories, inputs.userPrompt);
+      const { questions, dirCriteriaMap, fileCriteriaMap } = this.prompter.buildQuestions(dsl, skills, inputs.safetyRules, memories, inputs.userPrompt);
       const hasOverview = Object.keys(dirCriteriaMap).length > 0;
-      if (!hasOverview) delete questions.q1_target_subsystem;
+      if (!hasOverview) {
+        delete questions.q1_target_subsystem;
+        delete questions.q1_target_files;
+      }
       const model = this.client.getModel();
       const limits = this.client.getCapacityLimits(config);
       const unified: RoutingRequest = {
@@ -113,11 +143,14 @@ export class JevDualPipeline {
       if (parallel) {
         const a: RoutingRequest = {
           state: { user_task: inputs.userPrompt, codebase_trie_map: dsl },
-          questions: { q1_target_subsystem: questions.q1_target_subsystem },
+          questions: {
+            q1_target_subsystem: questions.q1_target_subsystem,
+            ...(questions.q1_target_files ? { q1_target_files: questions.q1_target_files } : {}),
+          },
         };
         const b: RoutingRequest = {
           state: { user_task: inputs.userPrompt, ...(skills.length ? { skill_policy: SKILL_EVALUATION_POLICY } : {}) },
-          questions: Object.fromEntries(Object.entries(questions).filter(([id]) => id !== 'q1_target_subsystem')),
+          questions: Object.fromEntries(Object.entries(questions).filter(([id]) => id !== 'q1_target_subsystem' && id !== 'q1_target_files')),
         };
         const aBatches = partitionOverview(a, model, limits);
         const bBatches = partitionCatalog(b, model, limits); // preflight both tracks before dispatching either
@@ -139,7 +172,7 @@ export class JevDualPipeline {
       const decision = this.prompter.parseAnswers(
         combined?.answers ?? { ...overview!.answers, ...catalog!.answers }, skills, dirCriteriaMap,
         Date.now() - t0, tokens, memories, inputs.safetyRules, config.maxInjectedMemoryGuards ?? 3, config.maxInjectedSkills ?? 3,
-        config.skillApplicabilityThreshold, config.memoryApplicabilityThreshold,
+        config.skillApplicabilityThreshold, config.memoryApplicabilityThreshold, fileCriteriaMap,
       );
       decision.requestUsage = requestUsage.map(usage => ({ ...usage, track: parallel ? usage.track : 'unified' }));
       decision.estimatedCapacity = estimateRequestCapacity(unified, model);

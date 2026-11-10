@@ -112,11 +112,15 @@ describe('pi-jev-navigator core test suite', () => {
       },
     ];
 
-    const { questions, dirCriteriaMap } = prompter.buildQuestions(
+    const { questions, dirCriteriaMap, fileCriteriaMap } = prompter.buildQuestions(
       '[internal/signature]\n  claude.go->Verify\n[internal/translator]\n  req.go->Convert',
       mockSkills,
       ['rule_no_translator']
     );
+    expect(fileCriteriaMap).toEqual({
+      file_0: 'internal/signature/claude.go -> Verify',
+      file_1: 'internal/translator/req.go -> Convert',
+    });
 
     // Verify backticked paths in questions
     expect(questions.q1_target_subsystem.instructions).toContain('`codebase_trie_map`');
@@ -134,6 +138,12 @@ describe('pi-jev-navigator core test suite', () => {
           none_or_new: 0.05,
         },
       },
+      q1_target_files: {
+        type: 'choice',
+        choice: 'file_0',
+        confidence: 0.88,
+        probabilities: { file_0: 0.72, file_1: 0.23, none_or_new: 0.05 },
+      },
       q2_skill_0: {
         type: 'noul',
         noul: 0.95,
@@ -146,13 +156,18 @@ describe('pi-jev-navigator core test suite', () => {
       },
     };
 
-    const decision = prompter.parseAnswers(mockAnswers, mockSkills, dirCriteriaMap, 450, 18000, [], ['rule_no_translator']);
+    const decision = prompter.parseAnswers(mockAnswers, mockSkills, dirCriteriaMap, 450, 18000, [], ['rule_no_translator'], 3, 3, 0.75, 0.75, fileCriteriaMap);
     expect(decision.safetyRules).toEqual(['rule_no_translator']);
 
     // Should contain both primary and secondary candidate
     expect(decision.targetSubsystems).toContain('internal/signature');
     expect(decision.targetSubsystems).toContain('internal/translator');
+    expect(decision.targetFiles).toEqual([
+      'internal/signature/claude.go -> Verify',
+      'internal/translator/req.go -> Convert',
+    ]);
     expect(decision.activatedSkill).toBe('claude-sig');
+    expect(new TailInjector().formatTailGuidance(decision)).toContain('internal/signature/claude.go -> Verify');
   });
 
   it('should handle TTL cache operations with expiration', () => {

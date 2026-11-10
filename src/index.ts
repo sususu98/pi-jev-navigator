@@ -339,6 +339,7 @@ export class JevNavigator {
       memory_retrieval: decision.memoryRetrieval,
       estimated_payload_tokens: decision.estimatedPayloadTokens, estimated_track_tokens: decision.estimatedTrackTokens,
       target_subsystems: decision.targetSubsystems,
+      target_files: decision.targetFiles ?? [],
       activated_skill: decision.activatedSkills === undefined ? decision.activatedSkill ?? null
         : decision.activatedSkills[0]?.name ?? null,
       activated_skills: decision.activatedSkills ?? (decision.activatedSkill
@@ -490,6 +491,7 @@ export default function registerJevNavigatorExtension(
         ctx.ui.notify([
           '🎯 [Jev Decision Result]',
           `• Target: ${decision.targetSubsystems?.join(', ') || 'General'}`,
+          ...(decision.targetFiles?.length ? [`• Files: ${decision.targetFiles.join(' | ')}`] : []),
           `• Skills: ${(decision.activatedSkills === undefined ? decision.activatedSkill
             : decision.activatedSkills.map(skill => `${skill.name} (${JSON.stringify(skill.path)})`).join(', ')) || 'None'}`,
           `• Safety: ${decision.safetyRules?.join('; ') || 'Standard'}`,

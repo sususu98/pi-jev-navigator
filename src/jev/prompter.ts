@@ -74,21 +74,58 @@ export class JevPrompter {
     safetyRules: string[],
     memories: MemoryGuard[] = [],
     _userPrompt: string = ''
-  ): { questions: Record<string, JevQuestion>; dirCriteriaMap: Record<string, string> } {
-    const allDirs = Array.from(new Set(Array.from(trieDsl.matchAll(/^\[([^\]]+)\]/gm), (m) => m[1])))
-      .filter((dir) => dir !== '~');
+  ): { questions: Record<string, JevQuestion>; dirCriteriaMap: Record<string, string>; fileCriteriaMap: Record<string, string> } {
+    const allDirs: string[] = [];
+    const seenDirs = new Set<string>();
+    const allFiles: Array<{ path: string; display: string }> = [];
+    const seenFiles = new Set<string>();
+    let currentDir = '';
+    for (const rawLine of trieDsl.split('\n')) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      const header = trimmed.match(/^\[([^\]]+)\]$/);
+      if (header) {
+        currentDir = header[1];
+        if (currentDir !== '~' && !seenDirs.has(currentDir)) {
+          seenDirs.add(currentDir);
+          allDirs.push(currentDir);
+        }
+        continue;
+      }
+      if (currentDir && currentDir !== '~' && trimmed.includes('->')) {
+        const arrowIdx = trimmed.indexOf('->');
+        const fileName = trimmed.slice(0, arrowIdx).trim();
+        const symbols = trimmed.slice(arrowIdx + 2).trim();
+        const filePath = currentDir === '.' ? fileName : `${currentDir}/${fileName}`;
+        if (!seenFiles.has(filePath)) {
+          seenFiles.add(filePath);
+          allFiles.push({ path: filePath, display: symbols ? `${filePath} -> ${symbols}` : filePath });
+        }
+      }
+    }
     const dirCriteriaMap: Record<string, string> = Object.fromEntries(allDirs.map((dir, i) => [`dir_${i}`, dir]));
     const dirCriteria = { ...dirCriteriaMap, none_or_new: 'General / New Modules / No specific directory' };
+    const fileCriteriaMap: Record<string, string> = Object.fromEntries(allFiles.map((file, i) => [`file_${i}`, file.display]));
+    const fileWireCriteria: Record<string, string> = Object.fromEntries(allFiles.map((file, i) => [`file_${i}`, file.path]));
+    const fileCriteria = { ...fileWireCriteria, none_or_new: 'General / New File / No specific existing file' };
     const ruleCriteria = Object.fromEntries(safetyRules.map((rule, i) => [`rule_${i}`, rule]));
     ruleCriteria.standard_safe = 'Standard safety practices and clean code guidelines';
     return {
       dirCriteriaMap,
+      fileCriteriaMap,
       questions: {
         q1_target_subsystem: {
           type: 'choice',
           instructions: 'Looking at `codebase_trie_map`, which directory is the primary implementation target for `user_task`?',
           criteria: dirCriteria,
         },
+        ...(allFiles.length > 0 ? {
+          q1_target_files: {
+            type: 'choice' as const,
+            instructions: 'Looking at `codebase_trie_map`, which specific file (with its exported symbols) is the primary implementation target for `user_task`?',
+            criteria: fileCriteria,
+          },
+        } : {}),
         ...buildSkillQuestions(skills, this.homeDir),
         q3_safety_guard: {
           type: 'choice',
@@ -111,9 +148,10 @@ export class JevPrompter {
     maxInjectedMemoryGuards: number = 3,
     maxInjectedSkills: number = 3,
     skillApplicabilityThreshold: number = DEFAULT_APPLICABILITY_THRESHOLD,
-    memoryApplicabilityThreshold: number = DEFAULT_APPLICABILITY_THRESHOLD
+    memoryApplicabilityThreshold: number = DEFAULT_APPLICABILITY_THRESHOLD,
+    fileCriteriaMap: Record<string, string> = {}
   ): DispatchDecision {
-    const decision: DispatchDecision = { latencyMs, inputTokens, rawAnswers: answers, targetSubsystems: [], safetyRules: [] };
+    const decision: DispatchDecision = { latencyMs, inputTokens, rawAnswers: answers, targetSubsystems: [], targetFiles: [], safetyRules: [] };
     const validateChoice = (answer: JevChoiceAnswer, allowed: Set<string>): void => {
       if (!allowed.has(answer.choice)) throw new Error('Unknown Jev choice');
       for (const [key, probability] of Object.entries(answer.probabilities || {})) {
@@ -124,7 +162,8 @@ export class JevPrompter {
     };
     const selectedKeys = (answer: JevChoiceAnswer, validKeys: string[], none: string, threshold: number): string[] => {
       validateChoice(answer, new Set([...validKeys, none]));
-      const keys = answer.choice === none ? [] : [answer.choice];
+      if (answer.choice === none) return [];
+      const keys = [answer.choice];
       for (const [key, probability] of Object.entries(answer.probabilities || {})) {
         if (key !== answer.choice && key !== none && probability >= threshold) keys.push(key);
       }
@@ -135,6 +174,25 @@ export class JevPrompter {
       decision.targetSubsystems = selectedKeys(q1, Object.keys(dirCriteriaMap), 'none_or_new', 0.25)
         .map((key) => dirCriteriaMap[key]);
       decision.confidence = q1.confidence;
+    }
+    const q1Files = answers.q1_target_files;
+    if (q1Files?.type === 'choice' && Object.keys(fileCriteriaMap).length > 0) {
+      validateChoice(q1Files, new Set([...Object.keys(fileCriteriaMap), 'none_or_new']));
+      if (q1Files.choice !== 'none_or_new') {
+        const probs = q1Files.probabilities || {};
+        const topProb = probs[q1Files.choice] ?? q1Files.confidence ?? 1;
+        const noneProb = probs.none_or_new ?? 0;
+        const threshold = Math.min(0.25, Math.max(0.02, topProb * 0.25));
+        const fileKeys = [
+          q1Files.choice,
+          ...Object.entries(probs)
+            .filter(([key, p]) => key !== q1Files.choice && key !== 'none_or_new' && p >= threshold && p > noneProb)
+            .sort((a, b) => b[1] - a[1])
+            .map(([key]) => key),
+        ].slice(0, 5);
+        decision.targetFiles = fileKeys.map((key) => fileCriteriaMap[key]).filter(Boolean);
+        decision.confidence = q1Files.confidence;
+      }
     }
     const selectApplicable = <T>(candidates: T[], prefix: string, threshold: number, limit: number,
       identity: (candidate: T) => string): T[] => {

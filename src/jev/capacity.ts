@@ -183,8 +183,12 @@ export function partitionOverview(request: RoutingRequest, model: string, limits
   if (fitsRequest(request, model, limits)) return [request];
   const target = request.questions.q1_target_subsystem;
   if (target?.type !== 'choice') throw new Error('Jev task exceeds request capacity');
+  const targetFiles = request.questions.q1_target_files;
   const ids = new Map(Object.entries(target.criteria).map(([key, directory]) => [directory, key]));
-  const records: Array<{ directory: string; line: string }> = [];
+  const fileIds = targetFiles?.type === 'choice'
+    ? new Map(Object.entries(targetFiles.criteria).map(([key, entry]) => [entry, key]))
+    : undefined;
+  const records: Array<{ directory: string; line: string; fileEntry?: string }> = [];
   let directory: string | undefined;
   for (const line of (request.state.codebase_trie_map ?? '').split('\n')) {
     const header = line.match(/^\[([^\]]+)\]$/);
@@ -192,25 +196,45 @@ export function partitionOverview(request: RoutingRequest, model: string, limits
       directory = header[1];
       records.push({ directory, line: '' });
     } else if (directory !== undefined && line) {
-      records.push({ directory, line });
+      const trimmed = line.trim();
+      let fileEntry: string | undefined;
+      if (trimmed.includes('->')) {
+        const arrowIdx = trimmed.indexOf('->');
+        const fileName = trimmed.slice(0, arrowIdx).trim();
+        fileEntry = directory === '.' ? fileName : `${directory}/${fileName}`;
+      }
+      records.push({ directory, line, fileEntry });
     }
   }
   const make = (items: typeof records): RoutingRequest => {
     const lines: string[] = [];
     const criteria: Record<string, string> = {};
+    const fileCriteria: Record<string, string> = {};
     let previous: string | undefined;
     for (const item of items) {
       const id = ids.get(item.directory);
       if (!id || id === 'none_or_new') throw new Error('Unmapped overview directory');
       criteria[id] = item.directory;
+      if (item.fileEntry && fileIds) {
+        const fid = fileIds.get(item.fileEntry);
+        if (fid && fid !== 'none_or_new') fileCriteria[fid] = item.fileEntry;
+      }
       if (item.directory !== previous) lines.push(`[${item.directory}]`);
       if (item.line) lines.push(item.line);
       previous = item.directory;
     }
     criteria.none_or_new = target.criteria.none_or_new;
+    const nextQuestions: Record<string, JevQuestion> = {
+      ...request.questions,
+      q1_target_subsystem: { ...target, criteria },
+    };
+    if (targetFiles?.type === 'choice') {
+      fileCriteria.none_or_new = targetFiles.criteria.none_or_new;
+      nextQuestions.q1_target_files = { ...targetFiles, criteria: fileCriteria };
+    }
     return {
       state: { ...request.state, codebase_trie_map: lines.join('\n') },
-      questions: { ...request.questions, q1_target_subsystem: { ...target, criteria } },
+      questions: nextQuestions,
     };
   };
   const split = (items: typeof records): RoutingRequest[] => {
