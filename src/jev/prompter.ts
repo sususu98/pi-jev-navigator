@@ -173,8 +173,10 @@ export class JevPrompter {
     };
     const q1 = answers.q1_target_subsystem;
     if (q1?.type === 'choice') {
+      const dirOptionCount = Math.max(2, Object.keys(dirCriteriaMap).length + 1);
+      const minDirProb = Math.min(0.20, 2.0 / dirOptionCount);
       const keys = selectedKeys(q1, Object.keys(dirCriteriaMap), 'none_or_new', 0.25);
-      if ((q1.confidence ?? 1) >= 0.35) {
+      if ((q1.confidence ?? 1) >= minDirProb) {
         decision.targetSubsystems = keys.map((key) => dirCriteriaMap[key]);
       }
       decision.confidence = q1.confidence;
@@ -186,15 +188,17 @@ export class JevPrompter {
         const probs = q1Files.probabilities || {};
         const topProb = probs[q1Files.choice] ?? q1Files.confidence ?? 1;
         const noneProb = probs.none_or_new ?? 0;
-        if (topProb >= 0.20 && topProb > noneProb) {
-          const threshold = Math.min(0.22, Math.max(0.10, topProb * 0.30));
+        const fileOptionCount = Math.max(2, Object.keys(fileCriteriaMap).length + 1);
+        const minTopProb = Math.min(0.15, 2.5 / fileOptionCount);
+        if (topProb >= minTopProb && topProb > noneProb * 1.5) {
+          const threshold = Math.min(0.22, Math.max(minTopProb * 0.6, topProb * 0.35));
           const fileKeys = [
             q1Files.choice,
             ...Object.entries(probs)
               .filter(([key, p]) => key !== q1Files.choice && key !== 'none_or_new' && p >= threshold && p > noneProb)
               .sort((a, b) => b[1] - a[1])
               .map(([key]) => key),
-          ].slice(0, 5);
+          ].slice(0, 4);
           decision.targetFiles = fileKeys.map((key) => fileCriteriaMap[key]).filter(Boolean);
           decision.confidence = q1Files.confidence;
         }

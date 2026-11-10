@@ -169,9 +169,9 @@ export class JevNavigator {
       if (config.enableMemories !== false && isVectorRecallConfigured(config, this.homeDir)) {
         const earlier = recentContext.filter(message => message.role === 'user' && !message.anchor);
         const fileHint = safeBranchFiles.length ? ` (${safeBranchFiles.slice(0, 3).join(', ')})` : '';
-        const vectorQuery = safePrompt.trim().length < 20 && earlier.length
-          ? `${earlier[earlier.length - 1].text}${fileHint} / ${safePrompt}`
-          : safePrompt.trim().length < 20 && fileHint
+        const vectorQuery = safePrompt.trim().length < 10 && earlier.length
+          ? `${earlier[earlier.length - 1].text.slice(-150)}${fileHint} / ${safePrompt}`
+          : safePrompt.trim().length < 10 && fileHint
             ? `${safePrompt}${fileHint}` : safePrompt;
         vectorPromise = this.vectorIndex.search(vectorQuery, this.projectRoot, config,
           { signal: effectiveSignal, secrets })

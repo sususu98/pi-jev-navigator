@@ -290,9 +290,10 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
             .filter(part => part.type === 'text').map(part => (part as any).text).join('');
         }
       }
-      if (tail) {
+      if (tail || (targetRun.decision && !targetRun.decision.bypassed)) {
         targetRun.guidanceDisplayed = true;
-        try { ctx.ui.notify(`${tail}\n\n${targetRun.telemetry ?? ''}`, 'info'); }
+        const displayBody = tail || "''";
+        try { ctx.ui.notify(`${displayBody}\n\n${targetRun.telemetry ?? ''}`, 'info'); }
         catch { /* UI failure must not affect wire history. */ }
       }
     };

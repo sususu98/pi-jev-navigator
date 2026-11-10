@@ -72,8 +72,11 @@ export function buildMemoryQueries(task: string, extraTerms: string[] = []): str
       ...(!/^[\p{Script=Han}]+$/u.test(stem) && stem.length <= 128 ? [quote(stem)] : []),
     ].filter(Boolean))] };
   });
+  // Join space-separated short Han segments (e.g. "写到 今天 的 cpa 28D 挑战" -> "写到今天的挑战")
+  // so 2-character Chinese words across spaces still form 3-character FTS5 trigrams.
+  const crossSpaceHan = trigrams((text.match(/\p{Script=Han}+/gu) ?? []).join(''));
   const latin = spread([...new Set(units.flatMap(unit => unit.latin))], 48);
-  const han = spread([...new Set(units.flatMap(unit => unit.han))], 96);
+  const han = spread([...new Set([...units.flatMap(unit => unit.han), ...crossSpaceHan])], 96);
   const queries = new Set<string>();
   // Pooled lexical views retain coverage even when precise views exceed the query cap.
   if (latin.length) queries.add(latin.map(quote).join(' OR '));
