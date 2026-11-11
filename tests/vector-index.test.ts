@@ -205,7 +205,7 @@ describe('embedding client and vector search', () => {
     for (const id of result.ids) expect(id).toMatch(/^hermes_\d+$/);
     expect(result.ids).toContain('hermes_1');
     expect(result.ids).toContain('hermes_2');
-    expect(result.ids).not.toContain('hermes_3'); // other project filtered by scope
+    expect(result.ids).toContain('hermes_3'); // cross-project memories also recalled
 
     const fresh = new HermesVectorIndex(home, embedTransport());
     const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-vector-empty-'));
@@ -353,7 +353,7 @@ for await (const line of rl) {
 
     const searchRes = await index.search(`Orchid query ${secret}`, root, digupConfig);
     expect(searchRes.status).toBe('ready');
-    expect(searchRes.ids).toEqual(['hermes_1']);
+    expect(searchRes.ids).toEqual(['hermes_1', 'hermes_2']);
 
     const recorded = fs.readFileSync(recordFile, 'utf8');
     expect(recorded).not.toContain(secret);

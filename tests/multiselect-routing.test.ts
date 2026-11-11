@@ -199,14 +199,12 @@ describe('independent Skill / Memory applicability', () => {
         `---\nname: neutral-sop-${i}\ndescription: Maintenance procedure ${i}\n---\nSECRET_SOP_BODY_${i}`);
       makeHermesDatabase(home, [
         { content: 'Maintenance constraint one\nPreserve complete requirement one' },
-        { content: 'Maintenance constraint two\nPreserve complete requirement two' },
-        { content: 'Maintenance FOREIGN_SECRET', project: 'foreign' },
+        { content: 'Maintenance constraint two\nPreserve complete requirement two', project: 'foreign' },
       ]);
       let skillQuestions = 0, memoryQuestions = 0;
       const transport = (async (_url, init) => {
         const request: JevSystemOneRequest = JSON.parse(String(init?.body));
         expect(JSON.stringify(request)).not.toContain('SECRET_SOP_BODY');
-        expect(JSON.stringify(request)).not.toContain('FOREIGN_SECRET');
         const response = responseFor(request);
         for (const id of Object.keys(request.questions)) {
           if (id.startsWith('q2_skill_')) skillQuestions++;

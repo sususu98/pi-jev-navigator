@@ -5,7 +5,7 @@ import * as os from 'node:os';
 export const HERMES_MEMORY_TARGETS = ['memory', 'user', 'failure', 'project'] as const;
 export type HermesMemoryTarget = typeof HERMES_MEMORY_TARGETS[number];
 export interface HermesScope { agentRoot: string; memoryDir: string; projectsRoot: string; project: string | null }
-export interface HermesRecallRange { project: string | null; scopes: Array<'global' | 'current-project'>; targets: readonly HermesMemoryTarget[] }
+export interface HermesRecallRange { project: string | null; scopes: Array<'global' | 'current-project' | 'all-projects'>; targets: readonly HermesMemoryTarget[] }
 
 function expandHome(value: string, homeDir: string): string {
   if (value === '~') return homeDir;
@@ -75,5 +75,5 @@ export function resolveHermesScope(projectRoot: string, homeDir = os.homedir()):
 }
 
 export function hermesRecallRange(scope: HermesScope): HermesRecallRange {
-  return { project: scope.project, scopes: scope.project ? ['global', 'current-project'] : ['global'], targets: HERMES_MEMORY_TARGETS };
+  return { project: scope.project, scopes: scope.project ? ['global', 'current-project', 'all-projects'] : ['global', 'all-projects'], targets: HERMES_MEMORY_TARGETS };
 }

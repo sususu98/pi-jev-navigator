@@ -544,21 +544,24 @@ export class HermesVectorIndex implements VectorIndexLike {
       const vec = Array.from(embedded.vectors[0]);
       let rows: Array<{ hermes_id: number }>;
       if (project) {
-        const [projectRows, globalRows] = await Promise.all([
+        const [projectRows, globalRows, otherProjectRows] = await Promise.all([
           table.query().nearestTo(vec).where(`project = ${sqlQuote(project)}`).limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
           table.query().nearestTo(vec).where('project IS NULL').limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
+          table.query().nearestTo(vec).where(`project IS NOT NULL AND project != ${sqlQuote(project)}`).limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
         ]);
         rows = Array.from(
-          { length: Math.max(projectRows.length, globalRows.length) },
-          (_, i) => [projectRows[i], globalRows[i]].filter((r): r is { hermes_id: number } => !!r),
+          { length: Math.max(projectRows.length, globalRows.length, otherProjectRows.length) },
+          (_, i) => [projectRows[i], globalRows[i], otherProjectRows[i]].filter((r): r is { hermes_id: number } => !!r),
         ).flat();
       } else {
-        rows = await table.query()
-          .nearestTo(vec)
-          .where('project IS NULL')
-          .limit(limit * 2)
-          .select(['id', 'hermes_id', '_distance'])
-          .toArray() as Array<{ hermes_id: number }>;
+        const [globalRows, projectRows] = await Promise.all([
+          table.query().nearestTo(vec).where('project IS NULL').limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
+          table.query().nearestTo(vec).where('project IS NOT NULL').limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
+        ]);
+        rows = Array.from(
+          { length: Math.max(globalRows.length, projectRows.length) },
+          (_, i) => [globalRows[i], projectRows[i]].filter((r): r is { hermes_id: number } => !!r),
+        ).flat();
       }
       const seen = new Set<number>();
       const ids: string[] = [];

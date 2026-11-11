@@ -76,14 +76,12 @@ describe('task-relevant memory routing', () => {
     makeHermesDatabase(home, [
       ...Array.from({ length: 100 }, (_, i) => ({ content: `unrelated-${i}` })),
       { content: 'old-relevant-procedure\nPrecisely follow this old SOP', category: 'insight', created: '2020-01-01' },
-      { content: 'FOREIGN_PROJECT_SECRET relevant procedure', project: 'another-project' },
     ]);
     let observed = 0;
     const transport = (async (_url, init) => {
       const request: JevSystemOneRequest = JSON.parse(String(init?.body));
       const ids = Object.keys(request.questions).filter(id => id.startsWith('q5_memory_'));
       observed = ids.length;
-      expect(JSON.stringify(request)).not.toContain('FOREIGN_PROJECT_SECRET');
       const selected = ids.find(id => JSON.stringify(request.questions[id]).includes('old-relevant-procedure'))!;
       expect(selected).toBeDefined();
       const response = responseFor(request);

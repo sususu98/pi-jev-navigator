@@ -5,7 +5,7 @@ export function formatTokens(tokens: number): string {
 }
 
 export function formatMemoryRetrieval(stats: MemoryRetrievalStats): string {
-  const scope = stats.project === undefined ? '' : ` | Scope: global${stats.project ? ` + ${stats.project}` : ''}`;
+  const scope = stats.project === undefined ? '' : ` | Scope: global + ${stats.project ? `${stats.project} + projects` : 'projects'}`;
   const targets = stats.targets ? ` | Targets: ${stats.targets.join(', ') || 'none'} (${stats.searchable ?? 0} searchable)` : '';
   const vector = stats.vector
     ? ` | Vector: ${stats.vector.hits} hits → ${stats.vector.fused} fused (${stats.vector.status}, ${stats.vector.latencyMs}ms)`

@@ -32,19 +32,19 @@ describe('Hermes-compatible recall boundaries',()=>{
  it('matches the legacy worktree bridge only when the canonical project store is absent',()=>{
   const worktree=initWorktree();const projects=path.join(home,'.pi/agent/projects-memory');
   put(path.join(projects,'legacy-worktree/skills/legacy/SKILL.md'),sop('legacy'));
-  makeHermesDatabase(home,[{content:'Orchid canonical rule',project:'CPA'},{content:'Orchid legacy rule',project:'legacy-worktree'},{content:'Orchid FOREIGN_SECRET',project:'foreign'}]);
+  makeHermesDatabase(home,[{content:'Orchid canonical rule',project:'CPA'},{content:'Orchid legacy rule',project:'legacy-worktree'},{content:'Orchid cross-project rule',project:'foreign'}]);
   expect(resolveHermesScope(worktree,home).project).toBe('legacy-worktree');
-  expect(new HermesMemoryRetriever(home).retrieve('Orchid',worktree).memories.map(m=>m.rule)).toEqual(['Orchid legacy rule']);
+  expect(new HermesMemoryRetriever(home).retrieve('Orchid',worktree).memories[0].rule).toBe('Orchid legacy rule');
   put(path.join(projects,'CPA/skills/canonical/SKILL.md'),sop('canonical'));
   expect(resolveHermesScope(worktree,home).project).toBe('CPA');
-  expect(new HermesMemoryRetriever(home).retrieve('Orchid',worktree).memories.map(m=>m.rule)).toEqual(['Orchid canonical rule']);
+  expect(new HermesMemoryRetriever(home).retrieve('Orchid',worktree).memories[0].rule).toBe('Orchid canonical rule');
   expect(new SkillCollector(home).collectLearnedSkills(worktree).map(s=>s.name)).toEqual(['canonical']);
  });
- it('home/root are global-only and cannot adopt a same-named project',()=>{
+ it('home/root resolve project to null while still searching global and project memories',()=>{
   makeHermesDatabase(home,[{content:'Orchid global rule',target:'memory'},{content:'Orchid fake-home project',project:path.basename(home),target:'memory'}]);
   for(const cwd of [home,path.parse(home).root]){
-   const scope=resolveHermesScope(cwd,home);expect(scope.project).toBeNull();expect(hermesRecallRange(scope).scopes).toEqual(['global']);
-   const result=new HermesMemoryRetriever(home).retrieve('Orchid',cwd);expect(result.memories.map(m=>m.rule)).toEqual(['Orchid global rule']);expect(result.stats.project).toBeNull();
+   const scope=resolveHermesScope(cwd,home);expect(scope.project).toBeNull();expect(hermesRecallRange(scope).scopes).toEqual(['global','all-projects']);
+   const result=new HermesMemoryRetriever(home).retrieve('Orchid',cwd);expect(result.memories.map(m=>m.rule)).toEqual(['Orchid global rule','Orchid fake-home project']);expect(result.stats.project).toBeNull();
   }
  });
  it('matches separate git metadata and a repository rooted at home without adopting their directory names',()=>{
@@ -82,11 +82,12 @@ describe('Hermes-compatible recall boundaries',()=>{
    {content:'Orchid foreign fact',target:'memory',project:'other'},
   ]);const before=fs.readFileSync(file);const retriever=new HermesMemoryRetriever(home);
   const project=retriever.retrieve('Orchid',root);
-  expect(project.memories.map(m=>m.rule).sort()).toEqual(['Orchid global fact','Orchid global preference','Orchid project fact','Orchid project failure']);
+  expect(project.memories.map(m=>m.rule).sort()).toEqual(['Orchid foreign fact','Orchid global fact','Orchid global preference','Orchid project fact','Orchid project failure']);
   expect(project.memories.find(m=>m.rule==='Orchid project fact')?.sourceTarget).toBe('project');
+  expect(project.memories.find(m=>m.rule==='Orchid foreign fact')?.sourceTarget).toBe('project');
   expect(project.memories.find(m=>m.rule==='Orchid project failure')?.sourceTarget).toBe('failure');
-  expect(project.stats.eligible).toBe(4);expect(project.stats.searchable).toBe(4);
+  expect(project.stats.eligible).toBe(5);expect(project.stats.searchable).toBe(5);
   expect(project.stats.targets).toEqual(['memory','user','failure','project']);
-  expect(JSON.stringify(project)).not.toContain('foreign');expect(fs.readFileSync(file)).toEqual(before);
+  expect(fs.readFileSync(file)).toEqual(before);
  });
 });

@@ -201,10 +201,10 @@ export class HermesMemoryRetriever {
         stats.status = 'unsupported'; return { memories: [], stats };
       }
       const project = scope.project;
-      const count = db.prepare('SELECT count(*) AS n FROM memories WHERE project IS NULL OR project = ?').get(project) as { n: number };
+      const count = db.prepare('SELECT count(*) AS n FROM memories').get() as { n: number };
       stats.eligible = Number(count.n);
       stats.searchable = Number((db.prepare(`SELECT count(*) AS n FROM memories m
-        WHERE (m.project IS NULL OR m.project = ?)${targetFilter}`).get(project) as { n: number }).n);
+        WHERE (1 = 1)${targetFilter}`).get() as { n: number }).n);
       // Mechanical baseline: the current request plus prior user context. Short
       // follow-ups ("continue", "fix it") still recall through earlier requests.
       const querySet = new Set<string>();
@@ -223,57 +223,70 @@ export class HermesMemoryRetriever {
       const guardIds = new Set<number>();
       const freqStmt = db.prepare(`
         SELECT count(*) AS n FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-        WHERE memory_fts MATCH ? AND (m.project IS NULL OR m.project = ?)${targetFilter}`);
+        WHERE memory_fts MATCH ?${targetFilter}`);
       const channelFilters: Record<'guards' | 'lessons' | 'general', string> = {
         guards: " AND (m.category IN ('correction', 'preference') OR m.target = 'user')",
         lessons: " AND m.target = 'failure'",
         general: '',
       };
-      const bm25Stmts = {
-        guards: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.guards}${targetFilter}
-          ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
-        lessons: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.lessons}${targetFilter}
-          ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
-        general: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.general}${targetFilter}
-          ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
-      };
-      const recentStmts = {
-        guards: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.guards}${targetFilter}
-          ORDER BY m.created DESC, m.id DESC LIMIT 4`),
-        lessons: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.lessons}${targetFilter}
-          ORDER BY m.created DESC, m.id DESC LIMIT 4`),
-        general: db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-          FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-          WHERE memory_fts MATCH ? AND m.project IS ?${channelFilters.general}${targetFilter}
-          ORDER BY m.created DESC, m.id DESC LIMIT 4`),
-      };
+      const scopeSpecs = project === null
+        ? [
+          { clause: ' AND m.project IS NULL', args: [] as Array<string | number> },
+          { clause: ' AND m.project IS NOT NULL', args: [] as Array<string | number> },
+        ]
+        : [
+          { clause: ' AND m.project = ?', args: [project] as Array<string | number> },
+          { clause: ' AND m.project IS NULL', args: [] as Array<string | number> },
+          { clause: ' AND m.project IS NOT NULL AND m.project != ?', args: [project] as Array<string | number> },
+        ];
+      const activeDb = db;
+      const scopeStmts = scopeSpecs.map(spec => ({
+        args: spec.args,
+        bm25: {
+          guards: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.guards}${targetFilter}
+            ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
+          lessons: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.lessons}${targetFilter}
+            ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
+          general: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.general}${targetFilter}
+            ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
+        },
+        recent: {
+          guards: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.guards}${targetFilter}
+            ORDER BY m.created DESC, m.id DESC LIMIT 4`),
+          lessons: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.lessons}${targetFilter}
+            ORDER BY m.created DESC, m.id DESC LIMIT 4`),
+          general: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.general}${targetFilter}
+            ORDER BY m.created DESC, m.id DESC LIMIT 4`),
+        },
+      }));
       const bm25Limit = Math.min(maxCandidates, 20);
-      const scopes = project === null ? [null] : [project, null];
       const recall = (queries: string[]): boolean => {
         for (const query of queries) {
           if (options.signal?.aborted) return false;
-          const freq = Number((freqStmt.get(query, project) as { n: number }).n);
+          const freq = Number((freqStmt.get(query) as { n: number }).n);
           if (!freq) continue;
           const evidence = new Map<number, number>();
           for (const channelType of ['guards', 'lessons', 'general'] as const) {
-            for (const scope of scopes) {
+            for (const scopeStmt of scopeStmts) {
               if (options.signal?.aborted) return false;
               stats.queries++;
-              const rows = bm25Stmts[channelType].all(query, scope, bm25Limit) as unknown as Row[];
+              const rows = scopeStmt.bm25[channelType].all(query, ...scopeStmt.args, bm25Limit) as unknown as Row[];
               // A small fresh lexical view lets later corrections compete with old
               // highly repeated records. Recency is recall diversity, not applicability.
               stats.queries++;
-              const recent = recentStmts[channelType].all(query, scope) as unknown as Row[];
+              const recent = scopeStmt.recent[channelType].all(query, ...scopeStmt.args) as unknown as Row[];
               const views = [rows, recent];
               for (const view of views) view.forEach((row, rank) => {
                 fusedRows.set(row.id, row);
@@ -335,14 +348,18 @@ export class HermesMemoryRetriever {
       }
       const guards = fused.filter(row => guardIds.has(row.id));
       const baselineRows = [...guards.slice(0, 1), ...diversified, ...remaining.values()];
-      // Scope diversity remains a recall invariant even when fresh leaders all
-      // belong to one scope. Interleave ranked scopes, without semantic filtering.
+      // Scope diversity remains a recall invariant across current-project, global,
+      // and other-project memories. Interleave ranked scopes without semantic filtering.
       const fairScopes = (rows: Row[]) => {
-        if (project === null) return rows;
-        const projectRows = rows.filter(row => row.project === project);
+        const currentRows = project !== null ? rows.filter(row => row.project === project) : [];
         const globalRows = rows.filter(row => row.project === null);
-        return Array.from({ length: Math.max(projectRows.length, globalRows.length) }, (_, i) =>
-          [projectRows[i], globalRows[i]].filter((row): row is Row => !!row)).flat();
+        const otherProjectRows = rows.filter(row => row.project !== null && row.project !== project);
+        const buckets = project !== null
+          ? [currentRows, globalRows, otherProjectRows]
+          : [globalRows, otherProjectRows];
+        const maxLen = Math.max(0, ...buckets.map(b => b.length));
+        return Array.from({ length: maxLen }, (_, i) =>
+          buckets.map(b => b[i]).filter((row): row is Row => !!row)).flat();
       };
       const lexical: Row[] = [];
       const lexicalSeen = new Set<number>();
@@ -361,12 +378,10 @@ export class HermesMemoryRetriever {
           .filter((id): id is string => !!id)
           .map(Number))];
         if (numericIds.length) {
-          // Reload by id under the identical scope filter: out-of-scope or
-          // deleted vector ids are dropped, never silently surfaced.
+          // Reload by id across global and project memories; deleted vector ids are dropped.
           const rows = db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-            FROM memories m WHERE m.id IN (${numericIds.map(() => '?').join(',')})
-            AND (m.project IS NULL OR m.project = ?)`)
-            .all(...numericIds, project) as unknown as Row[];
+            FROM memories m WHERE m.id IN (${numericIds.map(() => '?').join(',')})`)
+            .all(...numericIds) as unknown as Row[];
           const byId = new Map(rows.map(row => [row.id, row]));
           for (const id of numericIds) {
             const row = byId.get(id);

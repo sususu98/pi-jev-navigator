@@ -20,29 +20,29 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(base, { recursive: true, force: true }));
 
 describe('read-only Hermes retrieval', () => {
-  it('queries global and canonical project separately and excludes unrelated projects', () => {
+  it('queries global, current project, and cross-project memories simultaneously', () => {
     const file = makeHermesDatabase(home, [
       { content: 'WebSocket global constraint' },
       { content: 'WebSocket project constraint', project: 'CPA' },
-      { content: 'WebSocket FOREIGN_SECRET', project: 'foreign' },
+      { content: 'WebSocket cross-project constraint', project: 'foreign' },
     ]);
     const before = fs.readFileSync(file);
     const result = new HermesMemoryRetriever(home).retrieve('WebSocket', root);
-    expect(result.stats.eligible).toBe(2);
-    expect(result.memories).toHaveLength(2);
-    expect(result.memories.map(m => m.project).sort()).toEqual(['CPA', 'global']);
-    expect(JSON.stringify(result)).not.toContain('FOREIGN_SECRET');
+    expect(result.stats.eligible).toBe(3);
+    expect(result.memories).toHaveLength(3);
+    expect(result.memories.map(m => m.project)).toEqual(['CPA', 'global', 'foreign']);
     expect(fs.readFileSync(file)).toEqual(before);
   });
 
-  it('inherits the main repository identity for linked worktrees', () => {
+  it('inherits the main repository identity for linked worktrees and prioritizes canonical project first', () => {
     execFileSync('git', ['init', '-q', root]);
     execFileSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'initial']);
     const worktree = path.join(base, 'different-worktree-name');
     execFileSync('git', ['-C', root, 'worktree', 'add', '-qb', 'test', worktree]);
-    makeHermesDatabase(home, [{ content: 'WebSocket CPA rule', project: 'CPA' }, { content: 'WebSocket wrong rule', project: 'different-worktree-name' }]);
+    makeHermesDatabase(home, [{ content: 'WebSocket CPA rule', project: 'CPA' }, { content: 'WebSocket other rule', project: 'different-worktree-name' }]);
     const r = new HermesMemoryRetriever(home).retrieve('WebSocket', worktree);
-    expect(r.stats.eligible).toBe(1);
+    expect(r.stats.eligible).toBe(2);
+    expect(r.stats.project).toBe('CPA');
     expect(r.memories[0].project).toBe('CPA');
   });
 
@@ -171,13 +171,13 @@ describe('read-only Hermes retrieval', () => {
     makeHermesDatabase(home, [
       { content: 'Orchid capsule storage', project: 'CPA' },
       { content: 'worktree boundary', category: 'correction' },
-      { content: 'Orchid capsule FOREIGN_SECRET', project: 'other' },
+      { content: 'Orchid capsule cross-project storage', project: 'other' },
     ]);
     const result = new HermesMemoryRetriever(home).retrieve('worktree', root, { contextText: 'Orchid_capsule' });
     expect(result.memories.some(memory => memory.rule.includes('storage'))).toBe(true);
     expect(result.memories.some(memory => memory.rule.includes('boundary'))).toBe(true);
+    expect(result.memories.some(memory => memory.project === 'other')).toBe(true);
     expect(result.stats.candidateIds).toEqual(result.memories.map(memory => memory.id));
-    expect(JSON.stringify(result)).not.toContain('FOREIGN_SECRET');
     expect(result.stats.estimatedTokens).toBeLessThanOrEqual(8000);
   });
 
@@ -228,25 +228,24 @@ describe('read-only Hermes retrieval', () => {
     expect(result.stats.estimatedTokens).toBeLessThanOrEqual(8000);
   });
 
-  it('fuses in-scope vector recall with the lexical baseline via RRF', () => {
+  it('fuses global and cross-project vector recall with the lexical baseline via RRF', () => {
     makeHermesDatabase(home, [
       { content: 'WebSocket lexical and vector overlap', project: 'CPA' },
       { content: 'unrelated note without matching tokens', project: 'CPA' },
-      { content: 'WebSocket FOREIGN_SECRET', project: 'other' },
+      { content: 'cross-project vector hit without lexical match', project: 'other' },
       { content: 'WebSocket second lexical hit', project: 'CPA' },
     ]);
     const retriever = new HermesMemoryRetriever(home);
     const vector = { status: 'ready' as const, latencyMs: 5,
       ids: ['hermes_2', 'hermes_3', 'hermes_999', 'hermes_1'] };
     const fused = retriever.retrieve('WebSocket', root, { vector });
-    // A lexically unmatched but in-scope vector id still becomes a candidate.
+    // A lexically unmatched vector id and cross-project vector id both become candidates; deleted ids are ignored.
     expect(fused.memories.some(memory => memory.id === 'hermes_2')).toBe(true);
-    // Other-project ids are dropped by the same scope filter; deleted ids are ignored.
-    expect(fused.memories.some(memory => memory.id === 'hermes_3')).toBe(false);
-    expect(JSON.stringify(fused)).not.toContain('FOREIGN_SECRET');
+    expect(fused.memories.some(memory => memory.id === 'hermes_3')).toBe(true);
+    expect(fused.memories.some(memory => memory.id === 'hermes_999')).toBe(false);
     // Ranked high in both lists wins the fused order.
     expect(fused.memories[0].id).toBe('hermes_1');
-    expect(fused.stats.vector).toEqual({ status: 'ready', latencyMs: 5, hits: 2, fused: 2 });
+    expect(fused.stats.vector).toEqual({ status: 'ready', latencyMs: 5, hits: 3, fused: 3 });
     // Omitting vector ids produces identical candidates to no vector option at all.
     const baseline = retriever.retrieve('WebSocket', root);
     const empty = retriever.retrieve('WebSocket', root, { vector: { status: 'ready', latencyMs: 1, ids: [] } });
