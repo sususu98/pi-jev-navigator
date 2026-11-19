@@ -314,4 +314,86 @@ The following skills provide specialized instructions for specific tasks.
     });
     expect(scanResult.dsl).not.toContain('IgnoredFunc');
   });
+
+  it('rejects flat/low-confidence subsystem and file distributions and instructs none_or_new for greetings', () => {
+    const prompter = new JevPrompter();
+    const dsl20 = Array.from({ length: 20 }, (_, i) => `[internal/mod_${i}]\n  file_${i}.go->Handler${i}`).join('\n');
+    const built20 = prompter.buildQuestions(dsl20, [], []);
+
+    // Prompt and none_or_new criteria explicitly cover greetings and non-code tasks
+    expect(built20.questions.q1_target_subsystem.instructions).toContain('none_or_new');
+    expect(built20.questions.q1_target_subsystem.instructions).toContain('greeting');
+    expect((built20.questions.q1_target_subsystem as any).criteria.none_or_new).toContain('greeting');
+    expect(built20.questions.q1_target_files.instructions).toContain('none_or_new');
+    expect((built20.questions.q1_target_files as any).criteria.none_or_new).toContain('greeting');
+
+    // Reproduces flat "hi" distribution (top=0.1675, none=0.114 -> ratio 1.47 < 1.5)
+    const flatDecision = prompter.parseAnswers({
+      q1_target_subsystem: {
+        type: 'choice',
+        choice: 'dir_17',
+        confidence: 0.1675,
+        probabilities: { dir_17: 0.1675, dir_13: 0.1338, none_or_new: 0.114, dir_14: 0.0975 },
+      },
+      q1_target_files: {
+        type: 'choice',
+        choice: 'none_or_new',
+        confidence: 0.1251,
+        probabilities: { none_or_new: 0.1251, file_17: 0.1139 },
+      },
+    }, [], built20.dirCriteriaMap, 100, 1000, [], [], 3, 3, 0.75, 0.75, built20.fileCriteriaMap);
+    expect(flatDecision.targetSubsystems).toEqual([]);
+    expect(flatDecision.targetFiles).toEqual([]);
+    expect(new TailInjector().formatTailGuidance(flatDecision)).toBe('');
+
+    // Large-repo floor: 138 dirs + 688 files with low-prob greeting noise must not pass
+    const largeDirMap = Object.fromEntries(Array.from({ length: 137 }, (_, i) => [`dir_${i}`, `pkg/dir_${i}`]));
+    const largeFileMap = Object.fromEntries(Array.from({ length: 687 }, (_, i) => [`file_${i}`, `pkg/file_${i}.go -> Fn${i}`]));
+    const largeNoise = prompter.parseAnswers({
+      q1_target_subsystem: {
+        type: 'choice',
+        choice: 'dir_5',
+        confidence: 0.053,
+        probabilities: { dir_5: 0.053, dir_6: 0.050, none_or_new: 0.019 },
+      },
+      q1_target_files: {
+        type: 'choice',
+        choice: 'file_10',
+        confidence: 0.017,
+        probabilities: { file_10: 0.017, file_11: 0.010, none_or_new: 0.0041 },
+      },
+    }, [], largeDirMap, 100, 1000, [], [], 3, 3, 0.75, 0.75, largeFileMap);
+    expect(largeNoise.targetSubsystems).toEqual([]);
+    expect(largeNoise.targetFiles).toEqual([]);
+
+    // Legitimate large-repo matches above floor and none_or_new ratio still pass;
+    // secondary directories must also beat none_or_new.
+    const largeValid = prompter.parseAnswers({
+      q1_target_subsystem: {
+        type: 'choice',
+        choice: 'dir_5',
+        confidence: 0.148,
+        probabilities: { dir_5: 0.148, dir_6: 0.26, none_or_new: 0.022 },
+      },
+      q1_target_files: {
+        type: 'choice',
+        choice: 'file_10',
+        confidence: 0.065,
+        probabilities: { file_10: 0.065, file_11: 0.032, none_or_new: 0.0033 },
+      },
+    }, [], largeDirMap, 100, 1000, [], [], 3, 3, 0.75, 0.75, largeFileMap);
+    expect(largeValid.targetSubsystems).toEqual(['pkg/dir_5', 'pkg/dir_6']);
+    expect(largeValid.targetFiles).toEqual(['pkg/file_10.go -> Fn10', 'pkg/file_11.go -> Fn11']);
+
+    // Secondary directory with probability <= none_or_new is excluded
+    const secondaryGated = prompter.parseAnswers({
+      q1_target_subsystem: {
+        type: 'choice',
+        choice: 'dir_0',
+        confidence: 0.50,
+        probabilities: { dir_0: 0.50, dir_1: 0.25, none_or_new: 0.25 },
+      },
+    }, [], built20.dirCriteriaMap, 100, 1000);
+    expect(secondaryGated.targetSubsystems).toEqual(['internal/mod_0']);
+  });
 });

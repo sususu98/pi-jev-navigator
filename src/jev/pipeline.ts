@@ -2,7 +2,7 @@ import type {
   DispatchDecision, JevNavigatorConfig, SkillSummary, MemoryGuard, JevAnswer,
 } from '../types.js';
 import { JevClient } from './client.js';
-import { JevPrompter, SKILL_EVALUATION_POLICY } from './prompter.js';
+import { JevPrompter, SKILL_EVALUATION_POLICY, selectTargetSubsystemKeys, selectTargetFileEntries } from './prompter.js';
 import {
   assertRequestCapacity, estimateRequestTokens, estimateRequestCapacity, fitsRequest,
   partitionCatalog, partitionOverview, type RoutingRequest,
@@ -24,59 +24,60 @@ interface TrackResult {
 }
 type Dispatch = (request: RoutingRequest) => Promise<TrackResult>;
 
+interface OverviewBatchResult {
+  result: TrackResult;
+  dirOptionCount: number;
+  fileOptionCount: number;
+}
+
 /** Merge independently evaluated overview coverage; never compare batch-local skill confidence. */
-function mergeOverview(results: TrackResult[]): TrackResult {
+function mergeOverview(batches: OverviewBatchResult[]): TrackResult {
+  // Single-batch overview (e.g. parallel mode without partitioning): preserve raw probabilities
+  // and none_or_new verbatim so parseAnswers gates against the true distribution.
+  if (batches.length === 1) return batches[0].result;
   const answers: Record<string, JevAnswer> = {};
   const directories = new Set<string>();
   const files = new Map<string, number>();
   let confidence = 0;
   let fileConfidence = 0;
-  for (const result of results) {
+  for (const { result, dirOptionCount, fileOptionCount } of batches) {
     for (const [id, answer] of Object.entries(result.answers)) {
       if (id === 'q1_target_subsystem' && answer.type === 'choice') {
-        if (answer.choice !== 'none_or_new') {
-          directories.add(answer.choice);
-          for (const [key, probability] of Object.entries(answer.probabilities ?? {})) {
-            if (key !== 'none_or_new' && probability >= 0.25) directories.add(key);
-          }
-        }
-        confidence = Math.max(confidence, answer.confidence);
+        const optionCount = dirOptionCount || Object.keys(answer.probabilities ?? {}).length;
+        const selected = selectTargetSubsystemKeys(answer, optionCount);
+        for (const key of selected) directories.add(key);
+        if (selected.length > 0) confidence = Math.max(confidence, answer.confidence);
       } else if (id === 'q1_target_files' && answer.type === 'choice') {
-        if (answer.choice !== 'none_or_new') {
-          const probs = answer.probabilities ?? {};
-          const topProb = probs[answer.choice] ?? answer.confidence ?? 1;
-          const noneProb = probs.none_or_new ?? 0;
-          const threshold = Math.min(0.25, Math.max(0.02, topProb * 0.25));
-          files.set(answer.choice, Math.max(files.get(answer.choice) ?? 0, topProb));
-          for (const [key, probability] of Object.entries(probs)) {
-            if (key !== 'none_or_new' && probability >= threshold && probability > noneProb) {
-              files.set(key, Math.max(files.get(key) ?? 0, probability));
-            }
-          }
+        const optionCount = fileOptionCount || Object.keys(answer.probabilities ?? {}).length;
+        const selected = selectTargetFileEntries(answer, optionCount);
+        for (const [key, probability] of selected) {
+          files.set(key, Math.max(files.get(key) ?? 0, probability));
         }
-        fileConfidence = Math.max(fileConfidence, answer.confidence);
+        if (selected.length > 0) fileConfidence = Math.max(fileConfidence, answer.confidence);
       } else if (answer.type !== 'score' || answers[id]?.type !== 'score' || answer.score > answers[id].score) {
         answers[id] = answer;
       }
     }
   }
-  if (results.some((result) => result.answers.q1_target_subsystem)) {
-    // These are merged coverage flags, not a claimed global probability distribution.
+  if (batches.some(({ result }) => result.answers.q1_target_subsystem)) {
+    // These are merged coverage flags from per-batch gated winners, not a global probability distribution.
     answers.q1_target_subsystem = {
-      type: 'choice', choice: directories.values().next().value ?? 'none_or_new', confidence,
+      type: 'choice',
+      choice: directories.values().next().value ?? 'none_or_new',
+      confidence: directories.size ? confidence : 1,
       probabilities: directories.size ? Object.fromEntries([...directories].map((key) => [key, 1])) : { none_or_new: 1 },
     };
   }
-  if (results.some((result) => result.answers.q1_target_files)) {
+  if (batches.some(({ result }) => result.answers.q1_target_files)) {
     const sortedFiles = [...files.entries()].sort((a, b) => b[1] - a[1]);
     answers.q1_target_files = {
       type: 'choice',
       choice: sortedFiles[0]?.[0] ?? 'none_or_new',
-      confidence: fileConfidence,
+      confidence: sortedFiles.length ? fileConfidence : 1,
       probabilities: sortedFiles.length ? Object.fromEntries(sortedFiles) : { none_or_new: 1 },
     };
   }
-  return { answers, tokens: results.reduce((n, result) => n + result.tokens, 0), requests: results.length };
+  return { answers, tokens: batches.reduce((n, b) => n + b.result.tokens, 0), requests: batches.length };
 }
 
 export class JevDualPipeline {
@@ -195,7 +196,14 @@ export class JevDualPipeline {
   }
 
   private async evaluateOverview(requests: RoutingRequest[], dispatch: Dispatch): Promise<TrackResult> {
-    return mergeOverview(await Promise.all(requests.map(dispatch)));
+    const batches = await Promise.all(requests.map(async (request) => ({
+      result: await dispatch(request),
+      dirOptionCount: request.questions.q1_target_subsystem?.type === 'choice'
+        ? Object.keys(request.questions.q1_target_subsystem.criteria).length : 0,
+      fileOptionCount: request.questions.q1_target_files?.type === 'choice'
+        ? Object.keys(request.questions.q1_target_files.criteria).length : 0,
+    })));
+    return mergeOverview(batches);
   }
 
   private async evaluateCatalog(batches: RoutingRequest[], dispatch: Dispatch): Promise<TrackResult> {

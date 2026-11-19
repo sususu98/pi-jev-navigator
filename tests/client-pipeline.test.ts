@@ -149,7 +149,7 @@ describe('Jev candidate mapping and pipeline', () => {
     expect(built.questions.q2_skill_1).not.toHaveProperty('criteria');
     expect((built.questions.q2_skill_1 as any).instructions.candidate).toEqual(skills[1]);
     const response = responseFor(built);
-    (response.answers.q1_target_subsystem as any).choice = 'dir_1';
+    response.answers.q1_target_subsystem = { type: 'choice', choice: 'dir_1', confidence: 1, probabilities: { dir_1: 1 } };
     response.answers.q2_skill_1 = { type: 'noul', noul: 0.95 };
     (response.answers.q3_safety_guard as any).choice = 'rule_0';
     const decision = prompter.parseAnswers(response.answers, skills, built.dirCriteriaMap, 1, 1, [], rules);

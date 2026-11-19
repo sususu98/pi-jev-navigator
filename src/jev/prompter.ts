@@ -5,6 +5,44 @@ import {
 } from '../types.js';
 
 export const DEFAULT_APPLICABILITY_THRESHOLD = 0.75;
+export const SUBSYSTEM_MIN_PROB_FLOOR = 0.10;
+export const SUBSYSTEM_MIN_PROB_CAP = 0.20;
+export const SUBSYSTEM_NONE_RATIO = 1.5;
+export const FILE_MIN_PROB_FLOOR = 0.03;
+export const FILE_MIN_PROB_CAP = 0.15;
+export const FILE_NONE_RATIO = 1.5;
+
+/** Gate directory routing choices against both an absolute probability floor and the none_or_new margin. */
+export function selectTargetSubsystemKeys(answer: JevChoiceAnswer, optionCount: number): string[] {
+  if (answer.choice === 'none_or_new') return [];
+  const probs = answer.probabilities || {};
+  const topProb = probs[answer.choice] ?? answer.confidence ?? 1;
+  const noneProb = probs.none_or_new ?? 0;
+  const minDirProb = Math.max(SUBSYSTEM_MIN_PROB_FLOOR, Math.min(SUBSYSTEM_MIN_PROB_CAP, 2.0 / Math.max(2, optionCount)));
+  if (topProb < minDirProb || topProb <= noneProb * SUBSYSTEM_NONE_RATIO) return [];
+  const keys = [answer.choice];
+  for (const [key, probability] of Object.entries(probs)) {
+    if (key !== answer.choice && key !== 'none_or_new' && probability >= 0.25 && probability > noneProb) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+/** Gate file routing choices against both an absolute probability floor and the none_or_new margin. */
+export function selectTargetFileEntries(answer: JevChoiceAnswer, optionCount: number): Array<[string, number]> {
+  if (answer.choice === 'none_or_new') return [];
+  const probs = answer.probabilities || {};
+  const topProb = probs[answer.choice] ?? answer.confidence ?? 1;
+  const noneProb = probs.none_or_new ?? 0;
+  const minTopProb = Math.max(FILE_MIN_PROB_FLOOR, Math.min(FILE_MIN_PROB_CAP, 2.5 / Math.max(2, optionCount)));
+  if (topProb < minTopProb || topProb <= noneProb * FILE_NONE_RATIO) return [];
+  const threshold = Math.min(0.22, Math.max(minTopProb * 0.6, topProb * 0.35));
+  const secondary = Object.entries(probs)
+    .filter(([key, p]) => key !== answer.choice && key !== 'none_or_new' && p >= threshold && p > noneProb)
+    .sort((a, b) => b[1] - a[1]);
+  return ([[answer.choice, topProb], ...secondary] as Array<[string, number]>).slice(0, 4);
+}
 export const MEMORY_GUARD_INSTRUCTIONS = 'Does the constraint in `candidate.guidance` apply to the current `user_task`? True: active standing preference or enforced rule governing this task. False: not applicable, or an obsolete historical note describing limitations superseded by later context.';
 
 /** Shared once per request, not repeated for every skill. Candidate metadata stays data. */
@@ -104,10 +142,10 @@ export class JevPrompter {
       }
     }
     const dirCriteriaMap: Record<string, string> = Object.fromEntries(allDirs.map((dir, i) => [`dir_${i}`, dir]));
-    const dirCriteria = { ...dirCriteriaMap, none_or_new: 'General / New Modules / No specific directory' };
+    const dirCriteria = { ...dirCriteriaMap, none_or_new: 'None / Non-code task, greeting, general question, new module, or no specific directory' };
     const fileCriteriaMap: Record<string, string> = Object.fromEntries(allFiles.map((file, i) => [`file_${i}`, file.display]));
     const fileWireCriteria: Record<string, string> = Object.fromEntries(allFiles.map((file, i) => [`file_${i}`, file.path]));
-    const fileCriteria = { ...fileWireCriteria, none_or_new: 'General / New File / No specific existing file' };
+    const fileCriteria = { ...fileWireCriteria, none_or_new: 'None / Non-code task, greeting, general question, new file, or no specific existing file' };
     const ruleCriteria = Object.fromEntries(safetyRules.map((rule, i) => [`rule_${i}`, rule]));
     ruleCriteria.standard_safe = 'Standard safety practices and clean code guidelines';
     return {
@@ -116,13 +154,13 @@ export class JevPrompter {
       questions: {
         q1_target_subsystem: {
           type: 'choice',
-          instructions: 'Looking at `codebase_trie_map`, which directory is the primary implementation target for `user_task`?',
+          instructions: 'Looking at `codebase_trie_map`, which directory is the primary implementation target for `user_task`? Choose `none_or_new` if `user_task` is a greeting, non-code chat, general question, or does not target a specific existing directory.',
           criteria: dirCriteria,
         },
         ...(allFiles.length > 0 ? {
           q1_target_files: {
             type: 'choice' as const,
-            instructions: 'Looking at `codebase_trie_map`, which specific file (with its exported symbols) is the primary implementation target for `user_task`?',
+            instructions: 'Looking at `codebase_trie_map`, which specific file (with its exported symbols) is the primary implementation target for `user_task`? Choose `none_or_new` if `user_task` is a greeting, non-code chat, general question, or does not target a specific existing file.',
             criteria: fileCriteria,
           },
         } : {}),
@@ -173,35 +211,20 @@ export class JevPrompter {
     };
     const q1 = answers.q1_target_subsystem;
     if (q1?.type === 'choice') {
+      validateChoice(q1, new Set([...Object.keys(dirCriteriaMap), 'none_or_new']));
       const dirOptionCount = Math.max(2, Object.keys(dirCriteriaMap).length + 1);
-      const minDirProb = Math.min(0.20, 2.0 / dirOptionCount);
-      const keys = selectedKeys(q1, Object.keys(dirCriteriaMap), 'none_or_new', 0.25);
-      if ((q1.confidence ?? 1) >= minDirProb) {
-        decision.targetSubsystems = keys.map((key) => dirCriteriaMap[key]);
-      }
+      const keys = selectTargetSubsystemKeys(q1, dirOptionCount);
+      decision.targetSubsystems = keys.map((key) => dirCriteriaMap[key]);
       decision.confidence = q1.confidence;
     }
     const q1Files = answers.q1_target_files;
     if (q1Files?.type === 'choice' && Object.keys(fileCriteriaMap).length > 0) {
       validateChoice(q1Files, new Set([...Object.keys(fileCriteriaMap), 'none_or_new']));
-      if (q1Files.choice !== 'none_or_new') {
-        const probs = q1Files.probabilities || {};
-        const topProb = probs[q1Files.choice] ?? q1Files.confidence ?? 1;
-        const noneProb = probs.none_or_new ?? 0;
-        const fileOptionCount = Math.max(2, Object.keys(fileCriteriaMap).length + 1);
-        const minTopProb = Math.min(0.15, 2.5 / fileOptionCount);
-        if (topProb >= minTopProb && topProb > noneProb * 1.5) {
-          const threshold = Math.min(0.22, Math.max(minTopProb * 0.6, topProb * 0.35));
-          const fileKeys = [
-            q1Files.choice,
-            ...Object.entries(probs)
-              .filter(([key, p]) => key !== q1Files.choice && key !== 'none_or_new' && p >= threshold && p > noneProb)
-              .sort((a, b) => b[1] - a[1])
-              .map(([key]) => key),
-          ].slice(0, 4);
-          decision.targetFiles = fileKeys.map((key) => fileCriteriaMap[key]).filter(Boolean);
-          decision.confidence = q1Files.confidence;
-        }
+      const fileOptionCount = Math.max(2, Object.keys(fileCriteriaMap).length + 1);
+      const fileEntries = selectTargetFileEntries(q1Files, fileOptionCount);
+      if (fileEntries.length > 0) {
+        decision.targetFiles = fileEntries.map(([key]) => fileCriteriaMap[key]).filter(Boolean);
+        decision.confidence = q1Files.confidence;
       }
     }
     const selectApplicable = <T>(candidates: T[], prefix: string, threshold: number, limit: number,

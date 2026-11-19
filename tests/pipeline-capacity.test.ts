@@ -359,4 +359,63 @@ describe('bounded Jev tracks and independent catalog routing', () => {
     expect(text).toContain('(Parallel)');
     expect(text).not.toContain('32,000');
   });
+
+  it('preserves none_or_new gating in single-batch parallel mode and multi-batch partitioned overviews', async () => {
+    // 1. Single-batch parallel mode: must preserve none_or_new and reject flat subsystem/file answers
+    const smallDsl = Array.from({ length: 20 }, (_, i) => `[dir-${i}]\n file-${i}.ts->Sym${i}`).join('\n');
+    const parallelTransport = (async (_url, init) => {
+      const r = parse(init); assertBounded(r);
+      const response = responseFor(r);
+      if (r.questions.q1_target_subsystem?.type === 'choice') {
+        response.answers.q1_target_subsystem = {
+          type: 'choice', choice: 'dir_0', confidence: 0.1675,
+          probabilities: { dir_0: 0.1675, dir_1: 0.1338, none_or_new: 0.114 },
+        };
+      }
+      if (r.questions.q1_target_files?.type === 'choice') {
+        response.answers.q1_target_files = {
+          type: 'choice', choice: 'file_0', confidence: 0.04,
+          probabilities: { file_0: 0.04, none_or_new: 0.03 },
+        };
+      }
+      return Response.json(response);
+    }) as typeof fetch;
+    const parallelDecision = await pipeline(parallelTransport).execute(
+      { ...inputs, dsl: smallDsl, memories: [memory(0)] },
+      { executionMode: 'parallel' },
+    );
+    expect(parallelDecision?.bypassed).not.toBe(true);
+    expect(parallelDecision?.targetSubsystems).toEqual([]);
+    expect(parallelDecision?.targetFiles).toEqual([]);
+    expect((parallelDecision?.rawAnswers?.q1_target_subsystem as any)?.probabilities?.none_or_new).toBe(0.114);
+
+    // 2. Multi-batch partitioned overview: low-confidence/low-ratio noise batches must be rejected per batch
+    const largeDsl = Array.from({ length: 600 }, (_, i) => `[dir-${i}]\n file-${i}.ts->Sym${i}`).join('\n');
+    const multiBatchNoiseTransport = (async (_url, init) => {
+      const r = parse(init); assertBounded(r);
+      const response = responseFor(r);
+      const qSub = r.questions.q1_target_subsystem;
+      if (qSub?.type === 'choice') {
+        const firstDir = Object.keys(qSub.criteria).find((k) => k !== 'none_or_new')!;
+        response.answers.q1_target_subsystem = {
+          type: 'choice', choice: firstDir, confidence: 0.053,
+          probabilities: { [firstDir]: 0.053, none_or_new: 0.019 },
+        };
+      }
+      const qFiles = r.questions.q1_target_files;
+      if (qFiles?.type === 'choice') {
+        const firstFile = Object.keys(qFiles.criteria).find((k) => k !== 'none_or_new')!;
+        response.answers.q1_target_files = {
+          type: 'choice', choice: firstFile, confidence: 0.017,
+          probabilities: { [firstFile]: 0.017, none_or_new: 0.004 },
+        };
+      }
+      return Response.json(response);
+    }) as typeof fetch;
+    const multiDecision = await pipeline(multiBatchNoiseTransport).execute({ ...inputs, dsl: largeDsl }, {});
+    expect(multiDecision?.bypassed).not.toBe(true);
+    expect(multiDecision?.tokenBreakdown?.totalRequests).toBeGreaterThan(1);
+    expect(multiDecision?.targetSubsystems).toEqual([]);
+    expect(multiDecision?.targetFiles).toEqual([]);
+  });
 });
