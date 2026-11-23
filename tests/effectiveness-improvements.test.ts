@@ -168,6 +168,17 @@ describe('effectiveness improvements: caps, budgets, skill dedup, and outcome te
       expect(loaded.has(normalizeSkillPath(skillErr, home))).toBe(false);
       expect(loaded.has(normalizeSkillPath(skillC, home))).toBe(true);
 
+      // Inline <skill name="..." location="..."> expanded in user message after compaction
+      const branchWithInline = [
+        ...branch,
+        { type: 'message', message: { role: 'user', content: `<skill name="skill-a" location="${skillA}">
+# Skill A
+</skill>
+run this` } },
+      ];
+      const loadedInline = collectLoadedSkillPaths(branchWithInline, home);
+      expect(loadedInline.has(normalizeSkillPath(skillA, home))).toBe(true);
+
       fs.rmSync(home, { recursive: true, force: true });
     });
 
@@ -686,6 +697,7 @@ describe('effectiveness improvements: caps, budgets, skill dedup, and outcome te
       expect(loaded.has(normalizeMemoryRule(ruleInTail2))).toBe(true);
       expect(loaded.has(normalizeMemoryRule(ruleFailedReplace))).toBe(false);
       expect(loaded.has(normalizeMemoryRule(`[convention] ${ruleAdded} — Failed: 切分音频导致误判`))).toBe(true);
+      expect(normalizeMemoryRule('成本列展示 `cost_breakdown` 扣费明细')).toBe(normalizeMemoryRule('成本列展示 cost_breakdown 扣费明细'));
     });
 
     it('filters out already-loaded memories in HermesMemoryRetriever and JevNavigator when skipLoadedMemories is true', async () => {

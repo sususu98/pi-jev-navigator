@@ -66,7 +66,24 @@ function extractSkillReadPaths(part: { name?: unknown; arguments?: unknown }): s
 }
 
 /**
+ * Extract SKILL.md paths from inline `<skill name="..." location="...">` blocks
+ * expanded when a user explicitly invokes `/skill`.
+ */
+export function extractInlineSkillPaths(text: string): string[] {
+  if (!text || !text.includes('<skill')) return [];
+  const results: string[] = [];
+  const tagRe = /<skill\b[^>]*\blocation=(?:"([^"]+)"|'([^']+)')/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(text)) !== null) {
+    const raw = (m[1] ?? m[2] ?? '').trim();
+    if (raw) results.push(raw);
+  }
+  return results;
+}
+
+/**
  * Derive from the session branch the set of SKILL.md files successfully read
+ * (or explicitly expanded via inline `<skill location="...">` blocks)
  * after the latest compaction entry.
  */
 export function collectLoadedSkillPaths(
@@ -102,7 +119,19 @@ export function collectLoadedSkillPaths(
   for (const entry of active) {
     if (entry?.type !== 'message') continue;
     const msg = entry.message;
-    if (!msg || msg.role !== 'toolResult') continue;
+    if (!msg) continue;
+    if (msg.role === 'user') {
+      const userText = typeof msg.content === 'string'
+        ? msg.content
+        : Array.isArray(msg.content)
+          ? msg.content.filter((p: any) => p?.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('\n')
+          : '';
+      for (const rawPath of extractInlineSkillPaths(userText)) {
+        loaded.add(normalizeSkillPath(rawPath, cwd, homeDir));
+      }
+      continue;
+    }
+    if (msg.role !== 'toolResult') continue;
     const callId = msg.toolCallId || msg.tool_call_id;
     if (callId && toolCalls.has(callId) && msg.isError !== true) {
       for (const normalized of toolCalls.get(callId) ?? []) {

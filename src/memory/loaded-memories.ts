@@ -10,6 +10,7 @@ export function normalizeMemoryRule(raw: string): string {
   text = text.replace(HERMES_SCOPE_FOOTER_RE, '');
   text = text.replace(CATEGORY_PREFIX_RE, '');
   text = text.replace(HERMES_FAILED_SUFFIX_RE, '');
+  text = text.replace(/`/g, '');
   return text.replace(/\s+/g, ' ').trim();
 }
 

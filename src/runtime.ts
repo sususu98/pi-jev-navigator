@@ -8,7 +8,7 @@ import { formatRoutingStats, formatMemoryRetrieval } from './jev/stats.js';
 import { NavigationTailLedger, navigationMessageKey, type CurrentTail } from './injector/tail-ledger.js';
 import { SessionSkillPolicy } from './injector/skill-policy.js';
 import { collectBranchFileSignals, collectTaskContext } from './memory/task-context.js';
-import { collectLoadedSkillPaths, computeSkillOutcome } from './skills/loaded-skills.js';
+import { collectLoadedSkillPaths, computeSkillOutcome, extractInlineSkillPaths, normalizeSkillPath } from './skills/loaded-skills.js';
 import { collectLoadedMemoryRules } from './memory/loaded-memories.js';
 
 /** Request-local transformations only; never rewrite provider payloads or persisted transcripts. */
@@ -99,6 +99,9 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
     const sessionId = ctx.sessionManager?.getSessionId?.();
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
     const loadedSkillPaths = collectLoadedSkillPaths(branch, ctx.cwd);
+    for (const rawPath of extractInlineSkillPaths(event.text)) {
+      loadedSkillPaths.add(normalizeSkillPath(rawPath, ctx.cwd));
+    }
     const loadedMemoryRules = collectLoadedMemoryRules(branch);
     const recentContext = collectTaskContext(branch);
     const branchFiles = collectBranchFileSignals(branch, ctx.cwd);
@@ -162,6 +165,9 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
       const sessionId = ctx.sessionManager?.getSessionId?.();
       const branch = ctx.sessionManager?.getBranch?.() ?? [];
       const loadedSkillPaths = collectLoadedSkillPaths(branch, ctx.cwd);
+      for (const rawPath of extractInlineSkillPaths(event.prompt)) {
+        loadedSkillPaths.add(normalizeSkillPath(rawPath, ctx.cwd));
+      }
       const loadedMemoryRules = collectLoadedMemoryRules(branch);
       const recentContext = collectTaskContext(branch);
       const branchFiles = collectBranchFileSignals(branch, ctx.cwd);
