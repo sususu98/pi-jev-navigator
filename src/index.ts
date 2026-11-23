@@ -206,16 +206,13 @@ export class JevNavigator {
       }
       skillsCount = skills.length;
 
-      const tBeforeVectorAwait = Date.now();
-      const vectorResult = vectorPromise ? await vectorPromise : undefined;
-      const vectorWait = Date.now() - tBeforeVectorAwait;
-
       const loadedMemorySet = config.skipLoadedMemories !== false && options.loadedMemoryRules
         ? new Set(Array.from(options.loadedMemoryRules, r => normalizeMemoryRule(r)).filter(Boolean))
         : undefined;
 
-      const retrieval = config.enableMemories !== false
-        ? this.memoryRetriever.retrieve(userPrompt, this.projectRoot, {
+      // Run synchronous SQLite FTS5 lexical recall concurrently while async vector search is in flight.
+      const preparedLexical = config.enableMemories !== false
+        ? this.memoryRetriever.prepareLexical(userPrompt, this.projectRoot, {
           maxCandidates: config.memoryCandidateLimit,
           maxTokens: config.memoryCandidateTokens,
           signal: effectiveSignal,
@@ -223,9 +220,16 @@ export class JevNavigator {
             ...recentContext.filter(message => message.role === 'user' && !message.anchor).map(message => message.text),
             ...safeBranchFiles,
           ].join('\n'),
-          vector: vectorResult,
           loadedMemoryRules: loadedMemorySet,
         }) : undefined;
+
+      const tBeforeVectorAwait = Date.now();
+      const vectorResult = vectorPromise ? await vectorPromise : undefined;
+      const vectorWait = Date.now() - tBeforeVectorAwait;
+
+      const retrieval = preparedLexical
+        ? this.memoryRetriever.finalizeRetrieval(preparedLexical, vectorResult)
+        : undefined;
       this.lastMemoryRetrieval = retrieval?.stats;
       memoriesSkippedLoaded = retrieval?.stats.skippedLoaded ?? 0;
       const rawMemories = retrieval?.memories ?? [];
@@ -273,7 +277,12 @@ export class JevNavigator {
       const timing = { collect_ms, vector_ms, jev_ms, total_ms };
 
       if (decision && retrieval) {
-        retrieval.stats.selected = decision.activatedMemoryGuards?.length ?? (decision.activatedMemoryGuard ? 1 : 0);
+        const selectedGuards = decision.activatedMemoryGuards ?? (decision.activatedMemoryGuard ? [decision.activatedMemoryGuard] : []);
+        retrieval.stats.selected = selectedGuards.length;
+        if (retrieval.stats.vector && vectorResult?.status === 'ready') {
+          const vectorIdSet = new Set(vectorResult.ids);
+          retrieval.stats.vector.selected = selectedGuards.filter(g => vectorIdSet.has(g.id)).length;
+        }
         decision.memoryRetrieval = retrieval.stats;
       }
       if (!decision || decision.bypassed) {
@@ -424,8 +433,8 @@ export class JevNavigator {
       memoryRetrieval: this.lastMemoryRetrieval,
       vectorStatus: {
         enabled: config.enableMemories !== false && isVectorRecallConfigured(config, this.homeDir),
-        chunks: this.vectorIndex.chunkCount(),
-        lastSync: this.vectorIndex.lastSyncResult(),
+        chunks: this.vectorIndex.chunkCount(this.projectRoot),
+        lastSync: this.vectorIndex.lastSyncResult(this.projectRoot),
       },
       cached: graph.fromCache,
       lastRoutingStats: this.lastDecision ? formatRoutingStats(this.lastDecision) : 'No successful routing in this session',

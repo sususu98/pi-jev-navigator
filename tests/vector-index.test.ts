@@ -70,6 +70,37 @@ describe('vector index sync', () => {
     const table = await (await lancedb.connect(dbDir())).openTable('hermes_memories_v1');
     const rows = await table.query().select(['id']).toArray() as Array<{ id: string }>;
     expect(rows.map(row => row.id).sort()).toEqual(['hermes_1#0', 'hermes_3#0', 'hermes_9#0']);
+
+    // Project attribution migration without content change must also trigger re-sync
+    const dbProj = new DatabaseSync(file);
+    dbProj.exec("UPDATE memories SET project='repo' WHERE id=3;");
+    dbProj.close();
+    const fourth = await index.sync(root, config());
+    expect(fourth.status).toBe('ready');
+    expect(fourth.deleted).toBe(1);
+    expect(fourth.added).toBe(1);
+    const updatedRows = await (await (await import('@lancedb/lancedb')).connect(dbDir())).openTable('hermes_memories_v1');
+    const row3 = (await updatedRows.query().where("id = 'hermes_3#0'").select(['project']).toArray() as Array<{ project: string | null }>)[0];
+    expect(row3?.project).toBe('repo');
+
+    // Persisted .sync-state.json makes lastSync/chunkCount visible to fresh cross-process instances
+    const crossProcess = new HermesVectorIndex(home, embedTransport());
+    expect(crossProcess.chunkCount()).toBeUndefined();
+    expect(crossProcess.chunkCount(root)).toBe(3);
+    expect(crossProcess.lastSyncResult(root)?.status).toBe('ready');
+  });
+
+  it('rebuilds the LanceDB table cleanly when embeddingDims changes', async () => {
+    makeHermesDatabase(home, [{ content: 'Dimension migration rule', project: 'repo' }]);
+    const idx1 = new HermesVectorIndex(home, embedTransport());
+    expect((await idx1.sync(root, config({ embeddingDims: 768 }))).status).toBe('ready');
+
+    const vec512 = Array.from({ length: 512 }, (_, i) => (i === 0 ? 1 : 0));
+    const idx2 = new HermesVectorIndex(home, embedTransport(() => ({ model: 'unsloth/embeddinggemma-2-GGUF', embedding: vec512 })));
+    const migrated = await idx2.sync(root, config({ embeddingDims: 512 }));
+    expect(migrated.status).toBe('ready');
+    expect(migrated.added).toBe(1);
+    expect(idx2.chunkCount()).toBe(1);
   });
 
   it('reports busy while another sync holds the lock and ignores a stale lock', async () => {
@@ -256,8 +287,20 @@ describe('evaluatePrompt vector fail-open', () => {
     const decision = await nav.evaluatePrompt('继续', [], undefined,
       { recentContext: [{ role: 'user', text: 'Earlier substantial request' }] });
     expect(queries).toEqual(['Earlier substantial request / 继续']);
-    expect(decision?.memoryRetrieval?.vector).toEqual({ status: 'ready', latencyMs: 4, hits: 1, fused: 1 });
+    expect(decision?.memoryRetrieval?.vector).toEqual({ status: 'ready', latencyMs: 4, hits: 1, fused: 1, selected: 0 });
     expect(decision?.memoryRetrieval?.candidateIds).toContain('hermes_1');
+
+    // When Jev selects a vector-recalled memory (noul >= 0.75), vector.selected counts it.
+    const navSelected = new JevNavigator(root, vectorConfig, home, (async (_url, init) => {
+      const req = JSON.parse(String(init?.body));
+      const resp = responseFor(req);
+      for (const qid of Object.keys(resp.answers)) {
+        if (qid.startsWith('q5_memory_')) resp.answers[qid] = { type: 'noul', noul: 0.92 };
+      }
+      return Response.json(resp);
+    }) as typeof fetch, fakeIndex(async () => ({ status: 'ready', ids: ['hermes_1'], latencyMs: 5 })));
+    const selDecision = await navSelected.evaluatePrompt('Orchid capsule');
+    expect(selDecision?.memoryRetrieval?.vector?.selected).toBe(1);
   });
 
   it('throttles background sync triggers per navigator', async () => {

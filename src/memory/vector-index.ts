@@ -26,8 +26,8 @@ export interface VectorIndexLike {
     options?: { signal?: AbortSignal; secrets?: string[] }): Promise<VectorSearchResult>;
   sync(projectRoot: string, config: JevNavigatorConfig,
     options?: { signal?: AbortSignal; secrets?: string[] }): Promise<VectorSyncResult>;
-  lastSyncResult(): VectorSyncResult | undefined;
-  chunkCount(): number | undefined;
+  lastSyncResult(projectRoot?: string): VectorSyncResult | undefined;
+  chunkCount(projectRoot?: string): number | undefined;
 }
 
 export const VECTOR_TABLE = 'hermes_memories_v1';
@@ -480,8 +480,43 @@ export class HermesVectorIndex implements VectorIndexLike {
 
   constructor(private homeDir = os.homedir(), private transport: typeof fetch = globalThis.fetch) {}
 
-  public lastSyncResult(): VectorSyncResult | undefined { return this.lastSync; }
-  public chunkCount(): number | undefined { return this.indexChunks; }
+  private readPersistedSyncState(projectRoot: string): VectorSyncResult | undefined {
+    try {
+      const statePath = path.join(this.dbDir(projectRoot).dir, '.sync-state.json');
+      if (!fs.existsSync(statePath)) return undefined;
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8')) as Partial<VectorSyncResult>;
+      if (typeof parsed.status !== 'string' || typeof parsed.finishedAt !== 'string' || typeof parsed.chunks !== 'number') {
+        return undefined;
+      }
+      return {
+        status: parsed.status as VectorStatus,
+        added: Number(parsed.added ?? 0),
+        deleted: Number(parsed.deleted ?? 0),
+        chunks: Number(parsed.chunks),
+        latencyMs: Number(parsed.latencyMs ?? 0),
+        finishedAt: parsed.finishedAt,
+      };
+    } catch { return undefined; }
+  }
+
+  private writePersistedSyncState(dir: string, state: VectorSyncResult): void {
+    try {
+      const statePath = path.join(dir, '.sync-state.json');
+      const tmpPath = path.join(dir, `.sync-state.${process.pid}.${Date.now()}.tmp`);
+      fs.writeFileSync(tmpPath, JSON.stringify(state) + '\n', { mode: 0o600 });
+      fs.renameSync(tmpPath, statePath);
+    } catch { /* best-effort observability only */ }
+  }
+
+  public lastSyncResult(projectRoot?: string): VectorSyncResult | undefined {
+    if (this.lastSync) return this.lastSync;
+    return projectRoot ? this.readPersistedSyncState(projectRoot) : undefined;
+  }
+
+  public chunkCount(projectRoot?: string): number | undefined {
+    if (this.indexChunks !== undefined) return this.indexChunks;
+    return projectRoot ? this.readPersistedSyncState(projectRoot)?.chunks : undefined;
+  }
 
   private async loadDeps(): Promise<LanceDeps | undefined> {
     if (this.depsFailed) return undefined;
@@ -542,6 +577,25 @@ export class HermesVectorIndex implements VectorIndexLike {
     const limit = Math.min(config.vectorCandidateLimit ?? DEFAULT_VECTOR_LIMIT, 128);
     try {
       const vec = Array.from(embedded.vectors[0]);
+      const interleave = (schedule: Array<Array<{ hermes_id: number }>>): Array<{ hermes_id: number }> => {
+        const uniqueBuckets = [...new Set(schedule)];
+        const cursors = new Map(uniqueBuckets.map(b => [b, 0]));
+        const total = uniqueBuckets.reduce((sum, b) => sum + b.length, 0);
+        const out: Array<{ hermes_id: number }> = [];
+        while (out.length < total) {
+          let progressed = false;
+          for (const bucket of schedule) {
+            const idx = cursors.get(bucket)!;
+            if (idx < bucket.length) {
+              out.push(bucket[idx]);
+              cursors.set(bucket, idx + 1);
+              progressed = true;
+            }
+          }
+          if (!progressed) break;
+        }
+        return out;
+      };
       let rows: Array<{ hermes_id: number }>;
       if (project) {
         const [projectRows, globalRows, otherProjectRows] = await Promise.all([
@@ -549,19 +603,15 @@ export class HermesVectorIndex implements VectorIndexLike {
           table.query().nearestTo(vec).where('project IS NULL').limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
           table.query().nearestTo(vec).where(`project IS NOT NULL AND project != ${sqlQuote(project)}`).limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
         ]);
-        rows = Array.from(
-          { length: Math.max(projectRows.length, globalRows.length, otherProjectRows.length) },
-          (_, i) => [projectRows[i], globalRows[i], otherProjectRows[i]].filter((r): r is { hermes_id: number } => !!r),
-        ).flat();
+        // Match Helper-retriever 2:2:1 interleaving so current-project and global
+        // vectors get priority slots while preserving cross-project recall.
+        rows = interleave([projectRows, globalRows, projectRows, globalRows, otherProjectRows]);
       } else {
         const [globalRows, projectRows] = await Promise.all([
           table.query().nearestTo(vec).where('project IS NULL').limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
           table.query().nearestTo(vec).where('project IS NOT NULL').limit(limit).select(['id', 'hermes_id', '_distance']).toArray() as Promise<Array<{ hermes_id: number }>>,
         ]);
-        rows = Array.from(
-          { length: Math.max(globalRows.length, projectRows.length) },
-          (_, i) => [globalRows[i], projectRows[i]].filter((r): r is { hermes_id: number } => !!r),
-        ).flat();
+        rows = interleave([globalRows, globalRows, projectRows]);
       }
       const seen = new Set<number>();
       const ids: string[] = [];
@@ -571,7 +621,6 @@ export class HermesVectorIndex implements VectorIndexLike {
         ids.push(`hermes_${row.hermes_id}`);
         if (ids.length >= limit) break;
       }
-      table.countRows().then(count => { this.indexChunks = count; }).catch(() => undefined);
       return done('ready', ids);
     } catch {
       // A cached handle that fails mid-query is dropped; the next call re-opens.
@@ -654,15 +703,27 @@ export class HermesVectorIndex implements VectorIndexLike {
         new deps.arrow.Field('vector', new deps.arrow.FixedSizeList(dims,
           new deps.arrow.Field('item', new deps.arrow.Float(deps.arrow.Precision.SINGLE), false)), false),
       ]);
-      const table = (await db.tableNames()).includes(VECTOR_TABLE)
-        ? await db.openTable(VECTOR_TABLE)
-        : await db.createEmptyTable(VECTOR_TABLE, schema);
+      let table: LanceTable;
+      if ((await db.tableNames()).includes(VECTOR_TABLE)) {
+        const opened = await db.openTable(VECTOR_TABLE);
+        const existingSchema = await opened.schema();
+        const vecField = existingSchema.fields.find((f: { name: string }) => f.name === 'vector') as { type?: { listSize?: number } } | undefined;
+        const existingDims = vecField?.type?.listSize;
+        if (typeof existingDims === 'number' && existingDims !== dims) {
+          await db.dropTable(VECTOR_TABLE);
+          table = await db.createEmptyTable(VECTOR_TABLE, schema);
+        } else {
+          table = opened;
+        }
+      } else {
+        table = await db.createEmptyTable(VECTOR_TABLE, schema);
+      }
 
-      const existing = new Map<string, { hash: string; model: string; hermesId: number }>();
-      const stored: Array<{ id: string; hermes_id: number; source_hash: string; model: string }> =
-        await table.query().select(['id', 'hermes_id', 'source_hash', 'model']).toArray();
+      const existing = new Map<string, { hash: string; model: string; project: string | null; hermesId: number }>();
+      const stored: Array<{ id: string; hermes_id: number; project: string | null; source_hash: string; model: string }> =
+        await table.query().select(['id', 'hermes_id', 'project', 'source_hash', 'model']).toArray();
       for (const row of stored) {
-        existing.set(row.id, { hash: row.source_hash, model: row.model, hermesId: row.hermes_id });
+        existing.set(row.id, { hash: row.source_hash, model: row.model, project: row.project ?? null, hermesId: row.hermes_id });
       }
 
       interface Spec { id: string; hermesId: number; chunkIndex: number; project: string | null; hash: string; text: string }
@@ -681,7 +742,7 @@ export class HermesVectorIndex implements VectorIndexLike {
       const stale = new Set<string>();
       for (const [id, row] of existing) {
         const spec = desired.get(id);
-        if (!spec || spec.hash !== row.hash || row.model !== model) stale.add(id);
+        if (!spec || spec.hash !== row.hash || row.model !== model || (spec.project ?? null) !== row.project) stale.add(id);
       }
       const missing = [...desired.values()].filter(spec => !existing.has(spec.id) || stale.has(spec.id))
         .slice(0, SYNC_CHUNK_CAP);
@@ -734,7 +795,9 @@ export class HermesVectorIndex implements VectorIndexLike {
         try { await table.optimize({ cleanupOlderThan: new Date() }); } catch { /* cosmetic */ }
       }
       try { this.indexChunks = await table.countRows(); } catch { /* keep last known count */ }
-      return record(failed ?? (options.signal?.aborted ? 'error' : 'ready'), added, deleted);
+      const result = record(failed ?? (options.signal?.aborted ? 'error' : 'ready'), added, deleted);
+      if (result.status === 'ready') this.writePersistedSyncState(dir, result);
+      return result;
     } catch {
       return record('error');
     } finally {

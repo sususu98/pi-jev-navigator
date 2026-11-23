@@ -26,6 +26,21 @@ export interface RetrievalOptions {
   };
 }
 export interface RetrievalResult { memories: MemoryGuard[]; stats: MemoryRetrievalStats }
+export interface PrecomputedMemory { memory: MemoryGuard; itemBytes: number }
+export interface PreparedLexicalRetrieval {
+  earlyResult?: RetrievalResult;
+  file: string;
+  project: string | null;
+  maxCandidates: number;
+  maxTokens: number;
+  signal?: AbortSignal;
+  loadedMemoryRules?: ReadonlySet<string> | Iterable<string>;
+  lexical: Row[];
+  fusedRows: Map<number, Row>;
+  precomputed: Map<number, PrecomputedMemory>;
+  stats: MemoryRetrievalStats;
+  elapsedMs: number;
+}
 const categories = new Set(['correction', 'preference', 'failure', 'convention', 'tool-quirk', 'insight', 'memory']);
 
 /** Uniform bounded sampling preserves both ends, rather than a permanent prefix quota. */
@@ -135,29 +150,71 @@ export function memoryFromRow(row: Row): MemoryGuard {
   };
 }
 
+function precomputeMemory(row: Row): PrecomputedMemory {
+  const memory = memoryFromRow(row);
+  const itemBytes = Buffer.byteLength(JSON.stringify(buildMemoryQuestions([memory])), 'utf8') - 2;
+  return { memory, itemBytes };
+}
+
+function interleaveByScope(rows: Row[], project: string | null): Row[] {
+  const currentRows = project !== null ? rows.filter(row => row.project === project) : [];
+  const globalRows = rows.filter(row => row.project === null);
+  const otherProjectRows = rows.filter(row => row.project !== null && row.project !== project);
+  const schedule = project !== null
+    ? [currentRows, globalRows, currentRows, globalRows, otherProjectRows]
+    : [globalRows, globalRows, otherProjectRows];
+  const cursors = new Map<Row[], number>([
+    [currentRows, 0], [globalRows, 0], [otherProjectRows, 0],
+  ]);
+  const total = currentRows.length + globalRows.length + otherProjectRows.length;
+  const out: Row[] = [];
+  while (out.length < total) {
+    let progressed = false;
+    for (const bucket of schedule) {
+      const idx = cursors.get(bucket)!;
+      if (idx < bucket.length) {
+        out.push(bucket[idx]);
+        cursors.set(bucket, idx + 1);
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+  return out;
+}
+
 /** Budget includes every structured Noul question and its complete memory text. */
-export function boundMemoryCandidates(rows: Row[][], maxCandidates: number, maxTokens: number): {
+export function boundMemoryCandidates(
+  rows: Row[][],
+  maxCandidates: number,
+  maxTokens: number,
+  precomputed?: ReadonlyMap<number, PrecomputedMemory>,
+): {
   memories: MemoryGuard[]; retrieved: number; budgetLimited: boolean; estimatedTokens: number;
 } {
   const unique = new Set<number>();
+  const seenContent = new Set<string>();
   const memories: MemoryGuard[] = [];
   let totalBytes = 2; // '{}'
   let limited = false;
   const retrieved = new Set(rows.flat().map((r) => r.id)).size;
-  // Interleave lexical sources; stable IDs deduplicate complete records.
+  // Interleave lexical sources; deduplicate by stable ID and normalized content
+  // (prevents case-split duplicate project copies such as CPA/cpa from wasting budget).
   for (let rank = 0; rank < Math.max(0, ...rows.map((r) => r.length)); rank++) {
     for (const channel of rows) {
       const row = channel[rank];
       if (!row || unique.has(row.id)) continue;
       unique.add(row.id);
-      const memory = memoryFromRow(row);
+      const normContent = normalizeMemoryRule(row.content);
+      if (normContent && seenContent.has(normContent)) continue;
+      if (normContent) seenContent.add(normContent);
       if (memories.length >= maxCandidates) { limited = true; continue; }
-      const itemBytes = Buffer.byteLength(JSON.stringify(buildMemoryQuestions([memory])), 'utf8') - 2;
-      const nextBytes = totalBytes + (memories.length > 0 ? 1 : 0) + itemBytes;
+      const cached = precomputed?.get(row.id) ?? precomputeMemory(row);
+      const nextBytes = totalBytes + (memories.length > 0 ? 1 : 0) + cached.itemBytes;
       if (Math.ceil(nextBytes / 2.85) > maxTokens) {
         limited = true; continue; // skip whole record, never slice a rule
       }
-      memories.push(memory);
+      memories.push(cached.memory);
       totalBytes = nextBytes;
     }
   }
@@ -172,18 +229,38 @@ export class HermesMemoryRetriever {
   constructor(private homeDir = os.homedir()) {}
 
 
-  public retrieve(task: string, projectRoot: string, options: RetrievalOptions = {}): RetrievalResult {
+  /**
+   * Phase 1 of retrieval: synchronous read-only SQLite FTS5 lexical recall and
+   * byte-cost precomputation. Safe to run concurrently while async vector search
+   * is in flight; always closes its SQLite handle before returning.
+   */
+  public prepareLexical(
+    task: string,
+    projectRoot: string,
+    options: Omit<RetrievalOptions, 'vector'> = {},
+  ): PreparedLexicalRetrieval {
     const start = performance.now();
     const stats: MemoryRetrievalStats = {
       source: 'hermes-sqlite', status: 'ready', eligible: 0, retrieved: 0, candidates: 0,
       selected: 0, latencyMs: 0, estimatedTokens: 0, queries: 0, budgetLimited: false,
     };
+    const emptyPrepared = (earlyStatus: MemoryRetrievalStats['status'], file = '', project: string | null = null, maxCandidates = 0, maxTokens = 0): PreparedLexicalRetrieval => {
+      stats.status = earlyStatus;
+      stats.latencyMs = performance.now() - start;
+      return {
+        earlyResult: { memories: [], stats },
+        file, project, maxCandidates, maxTokens,
+        signal: options.signal, loadedMemoryRules: options.loadedMemoryRules,
+        lexical: [], fusedRows: new Map(), precomputed: new Map(),
+        stats, elapsedMs: stats.latencyMs,
+      };
+    };
     let db: DatabaseSync | undefined;
     try {
-      if (options.signal?.aborted) { stats.status = 'cancelled'; return { memories: [], stats }; }
+      if (options.signal?.aborted) return emptyPrepared('cancelled');
       const maxCandidates = Math.min(options.maxCandidates ?? 64, 254);
       const maxTokens = Math.min(options.maxTokens ?? 8000, 48000);
-      if (maxCandidates <= 0 || maxTokens <= 0) { stats.status = 'disabled'; return { memories: [], stats }; }
+      if (maxCandidates <= 0 || maxTokens <= 0) return emptyPrepared('disabled');
       const scope = resolveHermesScope(projectRoot, this.homeDir);
       const file = path.join(scope.memoryDir, 'sessions.db');
       stats.project = scope.project;
@@ -192,13 +269,13 @@ export class HermesMemoryRetriever {
       const targetConditions = targets.map(target => target === 'project'
         ? "(m.target = 'memory' AND m.project IS NOT NULL)" : `m.target = '${target}'`);
       const targetFilter = ` AND (${targetConditions.join(' OR ')})`;
-      if (!fs.existsSync(file)) { stats.status = 'unavailable'; return { memories: [], stats }; }
+      if (!fs.existsSync(file)) return emptyPrepared('unavailable', file, scope.project, maxCandidates, maxTokens);
       db = new DatabaseSync(file, { readOnly: true });
       db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 0; BEGIN');
       // Refuse unknown schemas rather than pretending to support a different memory store.
       const fts = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'memory_fts'").get() as { sql?: string } | undefined;
       if (!fts?.sql || !/fts5/i.test(fts.sql) || !/trigram/i.test(fts.sql)) {
-        stats.status = 'unsupported'; return { memories: [], stats };
+        return emptyPrepared('unsupported', file, scope.project, maxCandidates, maxTokens);
       }
       const project = scope.project;
       const count = db.prepare('SELECT count(*) AS n FROM memories').get() as { n: number };
@@ -217,80 +294,69 @@ export class HermesMemoryRetriever {
       const queries = [...querySet].slice(0, 32);
       // Lexical document frequency gives precise views a fair chance before broad
       // boilerplate views. This orders recall only; Jev still decides applicability.
-      const fusedRows = new Map<number, Row>();
+      interface MetaRow {
+        id: number; project: string | null; target: string; category: string | null;
+        created: string; last_referenced: string; rank: number;
+      }
+      const matchedMeta = new Map<number, MetaRow>();
       const fusedScores = new Map<number, number>();
       const matchedViews = new Map<number, Map<string, number>>();
       const guardIds = new Set<number>();
-      const freqStmt = db.prepare(`
-        SELECT count(*) AS n FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
+      // Single metadata-only FTS5 scan per lexical query replaces 19 repeated
+      // count + (scope x channel x sort) scans while preserving exact per-bucket ranking.
+      const matchStmt = db.prepare(`SELECT m.id,m.project,m.target,m.category,m.created,m.last_referenced,bm25(memory_fts) AS rank
+        FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
         WHERE memory_fts MATCH ?${targetFilter}`);
-      const channelFilters: Record<'guards' | 'lessons' | 'general', string> = {
-        guards: " AND (m.category IN ('correction', 'preference') OR m.target = 'user')",
-        lessons: " AND m.target = 'failure'",
-        general: '',
+      const scopeCount = project === null ? 2 : 3;
+      const scopeOf = (rowProject: string | null): number => {
+        if (project === null) return rowProject === null ? 0 : 1;
+        if (rowProject === project) return 0;
+        return rowProject === null ? 1 : 2;
       };
-      const scopeSpecs = project === null
-        ? [
-          { clause: ' AND m.project IS NULL', args: [] as Array<string | number> },
-          { clause: ' AND m.project IS NOT NULL', args: [] as Array<string | number> },
-        ]
-        : [
-          { clause: ' AND m.project = ?', args: [project] as Array<string | number> },
-          { clause: ' AND m.project IS NULL', args: [] as Array<string | number> },
-          { clause: ' AND m.project IS NOT NULL AND m.project != ?', args: [project] as Array<string | number> },
-        ];
-      const activeDb = db;
-      const scopeStmts = scopeSpecs.map(spec => ({
-        args: spec.args,
-        bm25: {
-          guards: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.guards}${targetFilter}
-            ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
-          lessons: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.lessons}${targetFilter}
-            ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
-          general: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.general}${targetFilter}
-            ORDER BY bm25(memory_fts), m.last_referenced DESC, m.id ASC LIMIT ?`),
-        },
-        recent: {
-          guards: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.guards}${targetFilter}
-            ORDER BY m.created DESC, m.id DESC LIMIT 4`),
-          lessons: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.lessons}${targetFilter}
-            ORDER BY m.created DESC, m.id DESC LIMIT 4`),
-          general: activeDb.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-            FROM memories m JOIN memory_fts ON memory_fts.rowid=m.id
-            WHERE memory_fts MATCH ?${spec.clause}${channelFilters.general}${targetFilter}
-            ORDER BY m.created DESC, m.id DESC LIMIT 4`),
-        },
-      }));
+      const cmpBm25 = (a: MetaRow, b: MetaRow): number =>
+        a.rank - b.rank
+        || (b.last_referenced > a.last_referenced ? 1 : b.last_referenced < a.last_referenced ? -1 : 0)
+        || a.id - b.id;
+      const cmpRecent = (a: MetaRow, b: MetaRow): number =>
+        (b.created > a.created ? 1 : b.created < a.created ? -1 : 0)
+        || b.id - a.id;
       const bm25Limit = Math.min(maxCandidates, 20);
       const recall = (queries: string[]): boolean => {
         for (const query of queries) {
           if (options.signal?.aborted) return false;
-          const freq = Number((freqStmt.get(query) as { n: number }).n);
+          stats.queries++;
+          const matched = matchStmt.all(query) as unknown as MetaRow[];
+          const freq = matched.length;
           if (!freq) continue;
+          const buckets: Record<'guards' | 'lessons' | 'general', MetaRow[][]> = {
+            guards: Array.from({ length: scopeCount }, () => []),
+            lessons: Array.from({ length: scopeCount }, () => []),
+            general: Array.from({ length: scopeCount }, () => []),
+          };
+          for (const row of matched) {
+            const s = scopeOf(row.project);
+            buckets.general[s].push(row);
+            if (row.category === 'correction' || row.category === 'preference' || row.target === 'user') {
+              buckets.guards[s].push(row);
+            }
+            if (row.target === 'failure') {
+              buckets.lessons[s].push(row);
+            }
+          }
           const evidence = new Map<number, number>();
           for (const channelType of ['guards', 'lessons', 'general'] as const) {
-            for (const scopeStmt of scopeStmts) {
-              if (options.signal?.aborted) return false;
-              stats.queries++;
-              const rows = scopeStmt.bm25[channelType].all(query, ...scopeStmt.args, bm25Limit) as unknown as Row[];
+            for (const scoped of buckets[channelType]) {
+              if (!scoped.length) continue;
+              const bm25View = scoped.length <= bm25Limit ? [...scoped].sort(cmpBm25) : [...scoped].sort(cmpBm25).slice(0, bm25Limit);
               // A small fresh lexical view lets later corrections compete with old
               // highly repeated records. Recency is recall diversity, not applicability.
-              stats.queries++;
-              const recent = scopeStmt.recent[channelType].all(query, ...scopeStmt.args) as unknown as Row[];
-              const views = [rows, recent];
-              for (const view of views) view.forEach((row, rank) => {
-                fusedRows.set(row.id, row);
-                if (channelType !== 'general') guardIds.add(row.id);
+              const recentView = scoped.length <= 4 ? [...scoped].sort(cmpRecent) : [...scoped].sort(cmpRecent).slice(0, 4);
+              for (const view of [bm25View, recentView]) view.forEach((row, rank) => {
+                matchedMeta.set(row.id, row);
+                // Restrict protected guard slots to high-precision guard types
+                // (user / preference / correction / failure) so lower-hit insight/tool-quirk
+                // lessons do not crowd out standing user rules and corrections.
+                if (channelType === 'guards' || row.category === 'failure') guardIds.add(row.id);
                 // Overlapping category channels count once per lexical view.
                 evidence.set(row.id, Math.max(evidence.get(row.id) ?? 0, 1 / (60 + rank + 1)));
               });
@@ -308,20 +374,44 @@ export class HermesMemoryRetriever {
         }
         return true;
       };
-      if (!recall(queries)) { stats.status = 'cancelled'; return { memories: [], stats }; }
-      const hasProjectHit = project === null || [...fusedRows.values()].some(row => row.project === project);
-      if (fusedRows.size === 0 || !hasProjectHit) {
+      if (!recall(queries)) return emptyPrepared('cancelled', file, project, maxCandidates, maxTokens);
+      const hasProjectHit = project === null || [...matchedMeta.values()].some(row => row.project === project);
+      if (matchedMeta.size === 0 || !hasProjectHit) {
         const typoQueries = buildTypoFallbackQueries(task).filter(q => !querySet.has(q));
         if (typoQueries.length && !recall(typoQueries)) {
-          stats.status = 'cancelled';
-          return { memories: [], stats };
+          return emptyPrepared('cancelled', file, project, maxCandidates, maxTokens);
+        }
+      }
+      // Batch-load full content once for surviving lexical hits instead of reading blobs per query.
+      const fusedRows = new Map<number, Row>();
+      if (matchedMeta.size > 0) {
+        const allIds = [...matchedMeta.keys()];
+        for (let offset = 0; offset < allIds.length; offset += 500) {
+          const chunk = allIds.slice(offset, offset + 500);
+          const contentRows = db.prepare(`SELECT id, content FROM memories WHERE id IN (${chunk.map(() => '?').join(',')})`)
+            .all(...chunk) as unknown as Array<{ id: number; content: string }>;
+          for (const { id, content } of contentRows) {
+            const meta = matchedMeta.get(id);
+            if (meta) {
+              fusedRows.set(id, {
+                id: meta.id, project: meta.project, target: meta.target, category: meta.category,
+                content, created: meta.created, last_referenced: meta.last_referenced,
+              });
+            }
+          }
         }
       }
       // Prefer lexical evidence per serialized byte under the fixed budget. Whole
       // long records remain eligible; they cannot monopolize recall just because
-      // a consolidated entry mentions many unrelated identifiers.
-      const costs = new Map([...fusedRows.values()].map(row => [row.id,
-        Buffer.byteLength(JSON.stringify(buildMemoryQuestions([memoryFromRow(row)])), 'utf8')]));
+      // a consolidated entry mentions many unrelated identifiers. Precompute once
+      // and reuse in boundMemoryCandidates to avoid double JSON serialization.
+      const precomputed = new Map<number, PrecomputedMemory>();
+      const costs = new Map<number, number>();
+      for (const row of fusedRows.values()) {
+        const entry = precomputeMemory(row);
+        precomputed.set(row.id, entry);
+        costs.set(row.id, entry.itemBytes + 2);
+      }
       const priority = (row: Row) => fusedScores.get(row.id)! / Math.sqrt(costs.get(row.id)!);
       const priorities = new Map([...fusedRows.values()].map(row => [row.id, priority(row)]));
       const fused = [...fusedRows.values()].sort((a, b) => priorities.get(b.id)! - priorities.get(a.id)! || a.id - b.id);
@@ -347,30 +437,49 @@ export class HermesMemoryRetriever {
         for (const view of matchedViews.get(best.id)!.keys()) covered.add(view);
       }
       const guards = fused.filter(row => guardIds.has(row.id));
-      const baselineRows = [...guards.slice(0, 1), ...diversified, ...remaining.values()];
-      // Scope diversity remains a recall invariant across current-project, global,
-      // and other-project memories. Interleave ranked scopes without semantic filtering.
-      const fairScopes = (rows: Row[]) => {
-        const currentRows = project !== null ? rows.filter(row => row.project === project) : [];
-        const globalRows = rows.filter(row => row.project === null);
-        const otherProjectRows = rows.filter(row => row.project !== null && row.project !== project);
-        const buckets = project !== null
-          ? [currentRows, globalRows, otherProjectRows]
-          : [globalRows, otherProjectRows];
-        const maxLen = Math.max(0, ...buckets.map(b => b.length));
-        return Array.from({ length: maxLen }, (_, i) =>
-          buckets.map(b => b[i]).filter((row): row is Row => !!row)).flat();
-      };
+      const baselineSeen = new Set<number>();
+      const baselineRows: Row[] = [];
+      for (const row of [...guards.slice(0, 2), ...diversified, ...remaining.values()]) {
+        if (!baselineSeen.has(row.id)) { baselineSeen.add(row.id); baselineRows.push(row); }
+      }
       const lexical: Row[] = [];
       const lexicalSeen = new Set<number>();
-      for (const row of fairScopes(baselineRows)) {
-        // A row can appear both as the protected guard slot and in coverage
-        // order; the ranked channel is its first position, like the old dedupe.
+      for (const row of interleaveByScope(baselineRows, project)) {
         if (!lexicalSeen.has(row.id)) { lexicalSeen.add(row.id); lexical.push(row); }
       }
-      // Vector similarity is a second recall channel fused by reciprocal rank;
-      // it never decides relevance — Jev still sees the bounded fused list.
-      const vectorIds = options.vector?.status === 'ready' ? options.vector.ids ?? [] : [];
+      const elapsedMs = performance.now() - start;
+      stats.latencyMs = elapsedMs;
+      return {
+        file, project, maxCandidates, maxTokens,
+        signal: options.signal, loadedMemoryRules: options.loadedMemoryRules,
+        lexical, fusedRows, precomputed, stats, elapsedMs,
+      };
+    } catch {
+      return emptyPrepared('unavailable'); // no credentials, file content or untrusted SQLite error echo
+    } finally {
+      try { db?.exec('ROLLBACK'); } catch { /* may fail before BEGIN */ }
+      try { db?.close(); } catch { /* release even on missing/incompatible schema */ }
+    }
+  }
+
+  /**
+   * Phase 2 of retrieval: fuse async vector recall results with prepared lexical
+   * candidates, apply loaded-memory deduplication and serialized token budgeting.
+   */
+  public finalizeRetrieval(
+    prepared: PreparedLexicalRetrieval,
+    vector?: RetrievalOptions['vector'],
+  ): RetrievalResult {
+    if (prepared.earlyResult) return prepared.earlyResult;
+    const start = performance.now();
+    const { stats, project, maxCandidates, maxTokens, lexical, fusedRows, precomputed } = prepared;
+    let db: DatabaseSync | undefined;
+    try {
+      if (prepared.signal?.aborted) {
+        stats.status = 'cancelled';
+        return { memories: [], stats };
+      }
+      const vectorIds = vector?.status === 'ready' ? vector.ids ?? [] : [];
       const vectorRows: Row[] = [];
       if (vectorIds.length) {
         const numericIds = [...new Set(vectorIds
@@ -378,18 +487,28 @@ export class HermesMemoryRetriever {
           .filter((id): id is string => !!id)
           .map(Number))];
         if (numericIds.length) {
-          // Reload by id across global and project memories; deleted vector ids are dropped.
-          const rows = db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
-            FROM memories m WHERE m.id IN (${numericIds.map(() => '?').join(',')})`)
-            .all(...numericIds) as unknown as Row[];
-          const byId = new Map(rows.map(row => [row.id, row]));
+          const missingIds = numericIds.filter(id => !fusedRows.has(id));
+          const byId = new Map<number, Row>();
+          for (const id of numericIds) {
+            const existing = fusedRows.get(id);
+            if (existing) byId.set(id, existing);
+          }
+          if (missingIds.length) {
+            // Reload missing vector rows by id across global and project memories; deleted ids are dropped.
+            db = new DatabaseSync(prepared.file, { readOnly: true });
+            db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 0;');
+            const rows = db.prepare(`SELECT m.id,m.project,m.target,m.category,m.content,m.created,m.last_referenced
+              FROM memories m WHERE m.id IN (${missingIds.map(() => '?').join(',')})`)
+              .all(...missingIds) as unknown as Row[];
+            for (const row of rows) byId.set(row.id, row);
+          }
           for (const id of numericIds) {
             const row = byId.get(id);
             if (row) vectorRows.push(row);
           }
         }
       }
-      const fairVectorRows = fairScopes(vectorRows);
+      const fairVectorRows = interleaveByScope(vectorRows, project);
       const ranked = vectorIds.length
         ? (() => {
           const scores = new Map<number, { row: Row; score: number }>();
@@ -405,10 +524,10 @@ export class HermesMemoryRetriever {
             .map(entry => entry.row);
         })()
         : lexical;
-      const loadedSet = options.loadedMemoryRules
-        ? (options.loadedMemoryRules instanceof Set
-          ? options.loadedMemoryRules
-          : new Set(Array.from(options.loadedMemoryRules, r => normalizeMemoryRule(r)).filter(Boolean)))
+      const loadedSet = prepared.loadedMemoryRules
+        ? (prepared.loadedMemoryRules instanceof Set
+          ? prepared.loadedMemoryRules
+          : new Set(Array.from(prepared.loadedMemoryRules, r => normalizeMemoryRule(r)).filter(Boolean)))
         : undefined;
       let skippedLoaded = 0;
       const filteredRanked = loadedSet && loadedSet.size > 0
@@ -420,15 +539,15 @@ export class HermesMemoryRetriever {
           return true;
         })
         : ranked;
-      const bounded = boundMemoryCandidates([filteredRanked], maxCandidates, maxTokens);
+      const bounded = boundMemoryCandidates([filteredRanked], maxCandidates, maxTokens, precomputed);
       Object.assign(stats, { retrieved: ranked.length, skippedLoaded, candidates: bounded.memories.length,
         candidateIds: bounded.memories.map(memory => memory.id),
         budgetLimited: bounded.budgetLimited, estimatedTokens: bounded.estimatedTokens });
       if (!bounded.memories.length) stats.status = 'empty';
-      if (options.vector) {
+      if (vector) {
         const vectorIdSet = new Set(vectorIds);
         stats.vector = {
-          status: options.vector.status, latencyMs: options.vector.latencyMs,
+          status: vector.status, latencyMs: vector.latencyMs,
           hits: vectorRows.length,
           fused: bounded.memories.filter(memory => vectorIdSet.has(memory.id)).length,
         };
@@ -438,9 +557,13 @@ export class HermesMemoryRetriever {
       stats.status = 'unavailable'; // no credentials, file content or untrusted SQLite error echo
       return { memories: [], stats };
     } finally {
-      try { db?.exec('ROLLBACK'); } catch { /* may fail before BEGIN */ }
       try { db?.close(); } catch { /* release even on missing/incompatible schema */ }
-      stats.latencyMs = performance.now() - start;
+      stats.latencyMs = prepared.elapsedMs + (performance.now() - start);
     }
+  }
+
+  public retrieve(task: string, projectRoot: string, options: RetrievalOptions = {}): RetrievalResult {
+    const { vector, ...lexicalOptions } = options;
+    return this.finalizeRetrieval(this.prepareLexical(task, projectRoot, lexicalOptions), vector);
   }
 }

@@ -120,6 +120,8 @@ export interface MemoryRetrievalStats {
     hits: number;
     /** Final candidates that originated from the vector ranking. */
     fused: number;
+    /** Final Jev-selected memory guards that originated from the vector ranking. */
+    selected?: number;
   };
 }
 

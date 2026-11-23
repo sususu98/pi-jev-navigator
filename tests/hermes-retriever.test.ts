@@ -329,4 +329,55 @@ describe('read-only Hermes retrieval', () => {
     const fused = retriever.retrieve('unknown_query', root, { vector: vectorWithGlobalPrefix });
     expect(fused.memories.slice(0, 2).some(m => m.id === 'hermes_11')).toBe(true);
   });
+
+  it('deduplicates identical content across projects, prioritizes current/global 2:2:1, and uses single-pass FTS5', () => {
+    makeHermesDatabase(home, [
+      { content: 'Duplicate CPA bridge architecture rule for antigravity', project: 'CPA', category: 'convention' },
+      { content: 'Duplicate CPA bridge architecture rule for antigravity', project: 'cpa', category: 'convention' },
+      { content: 'Current project antigravity retry guard one', project: 'CPA', category: 'correction' },
+      { content: 'Current project antigravity retry guard two', project: 'CPA', category: 'correction' },
+      { content: 'Global antigravity preference one', project: null, target: 'user' },
+      { content: 'Global antigravity preference two', project: null, target: 'user' },
+      { content: 'Other project antigravity note alpha', project: 'other-alpha' },
+      { content: 'Other project antigravity note beta', project: 'other-beta' },
+    ]);
+    const retriever = new HermesMemoryRetriever(home);
+    const res = retriever.retrieve('antigravity', root);
+    // Single-pass FTS5 executes 1 query per lexical term (not 18+ per term).
+    expect(res.stats.queries).toBeLessThanOrEqual(4);
+    // Identical content duplicated under CPA and cpa appears only once, keeping canonical CPA.
+    const dupMatches = res.memories.filter(m => m.rule.includes('Duplicate CPA bridge architecture'));
+    expect(dupMatches).toHaveLength(1);
+    expect(dupMatches[0].project).toBe('CPA');
+    // Top 4 slots prioritize current and global ahead of cross-project hits (2:2:1).
+    const top4Other = res.memories.slice(0, 4).filter(m => m.project !== 'CPA' && m.project !== 'global');
+    expect(top4Other).toHaveLength(0);
+    // Cross-project memories remain reachable in the candidate pool.
+    expect(res.memories.some(m => m.project === 'other-alpha' || m.project === 'other-beta')).toBe(true);
+  });
+
+  it('produces bit-for-bit identical results between two-phase prepareLexical/finalizeRetrieval and retrieve()', () => {
+    makeHermesDatabase(home, [
+      { content: 'CPA antigravity retry guard alpha', project: 'CPA', category: 'correction' },
+      { content: 'Global antigravity timeout preference beta', project: null, target: 'user' },
+      { content: 'Unrelated lexical note recalled only by vector gamma', project: 'CPA', category: 'insight' },
+      { content: 'Cross-project vector hit delta', project: 'other-proj', category: 'memory' },
+    ]);
+    const retriever = new HermesMemoryRetriever(home);
+    const vector = { status: 'ready' as const, latencyMs: 12, ids: ['hermes_3', 'hermes_4', 'hermes_1'] };
+    const loaded = new Set(['Global antigravity timeout preference beta']);
+
+    const oneShot = retriever.retrieve('antigravity retry', root, {
+      maxCandidates: 16, maxTokens: 4000, contextText: 'CPA', vector, loadedMemoryRules: loaded,
+    });
+    const prepared = retriever.prepareLexical('antigravity retry', root, {
+      maxCandidates: 16, maxTokens: 4000, contextText: 'CPA', loadedMemoryRules: loaded,
+    });
+    const twoPhase = retriever.finalizeRetrieval(prepared, vector);
+
+    expect(twoPhase.memories).toEqual(oneShot.memories);
+    expect({ ...twoPhase.stats, latencyMs: 0 }).toEqual({ ...oneShot.stats, latencyMs: 0 });
+    expect(twoPhase.memories.map(m => m.id)).toContain('hermes_3');
+    expect(twoPhase.stats.skippedLoaded).toBe(1);
+  });
 });
