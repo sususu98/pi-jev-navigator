@@ -37,3 +37,30 @@ func TestRunRejectsInvalidRootAndOutput(t *testing.T) {
 		t.Fatal("expected output error")
 	}
 }
+
+func TestRunSkipsNestedGitRepositories(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "app.go"), []byte("package main\nfunc MainApp() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "nested", ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "nested", "leak.go"), []byte("package nested\nfunc Leaked() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"-root", root, "-quiet"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "app.go->MainApp") {
+		t.Fatalf("expected MainApp in output, got %q", out)
+	}
+	if strings.Contains(out, "Leaked") {
+		t.Fatalf("nested git repo leaked into output: %q", out)
+	}
+}

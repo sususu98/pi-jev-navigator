@@ -219,7 +219,10 @@ export class CodeGraphExtractor {
 
         if (entry.isDirectory()) {
           if (!ignoreDirs.has(name)) {
-            walk(path.join(currentDir, name), relDir ? `${relDir}/${name}` : name, depth + 1);
+            const childDir = path.join(currentDir, name);
+            // Skip nested git repositories / submodules / detached clones inside a workspace.
+            if (fs.existsSync(path.join(childDir, '.git'))) continue;
+            walk(childDir, relDir ? `${relDir}/${name}` : name, depth + 1);
           }
         } else if (entry.isFile()) {
           const fullPath = path.join(currentDir, name);

@@ -136,6 +136,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 			if strings.HasPrefix(info.Name(), ".") || ignoreDirs[info.Name()] {
 				return filepath.SkipDir
 			}
+			if _, err := os.Stat(filepath.Join(path, ".git")); err == nil {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 

@@ -67,4 +67,28 @@ func (t *T) M() {}
     expect(symbols).toContain('G');
     expect(symbols).toContain('M');
   });
+
+  test('skips nested git repositories while indexing normal subdirectories', () => {
+    const root = mkdtempSync(join(tmpdir(), 'jev-nested-git-'));
+    try {
+      mkdirSync(join(root, '.git'));
+      mkdirSync(join(root, 'src'));
+      writeFileSync(join(root, 'src', 'app.ts'), 'export function MainApp() {}');
+      // Nested clone with .git directory
+      mkdirSync(join(root, 'embedded-repo', '.git'), { recursive: true });
+      writeFileSync(join(root, 'embedded-repo', 'leak.go'), 'package main\nfunc LeakedFunc() {}');
+      // Nested worktree/submodule with .git file
+      mkdirSync(join(root, 'sub-worktree'), { recursive: true });
+      writeFileSync(join(root, 'sub-worktree', '.git'), 'gitdir: ../somewhere');
+      writeFileSync(join(root, 'sub-worktree', 'sub.ts'), 'export function SubLeak() {}');
+
+      const graph = extractor.generateTrieDSL({ rootDir: root, excludeTests: true });
+      expect(graph.dsl).toContain('app.ts->MainApp');
+      expect(graph.dsl).not.toContain('LeakedFunc');
+      expect(graph.dsl).not.toContain('SubLeak');
+      expect(graph.totalFiles).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
