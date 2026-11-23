@@ -137,6 +137,37 @@ describe('Jev request boundaries', () => {
       expect(new JevClient(undefined, undefined, undefined, path.join(home, 'missing'), home).getApiKey()).toBeNull();
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
+
+  it('retries once on transient pre-response fetch socket reset, never on HTTP errors or aborts', async () => {
+    let calls = 0;
+    const flakyTransport = (async () => {
+      calls++;
+      if (calls === 1) throw new TypeError('fetch failed');
+      return Response.json(responseFor(request));
+    }) as typeof fetch;
+    const client = new JevClient('https://fixture.invalid', 'test', 'FAKE', undefined, '/unused', flakyTransport);
+    const res = await client.evaluate(request, 5000);
+    expect(calls).toBe(2);
+    expect(res.response.usage.input_tokens).toBeGreaterThanOrEqual(0);
+
+    // HTTP 503 must not retry
+    let httpCalls = 0;
+    const httpErrClient = new JevClient('https://fixture.invalid', 'test', 'FAKE', undefined, '/unused', (async () => {
+      httpCalls++;
+      return new Response('busy', { status: 503 });
+    }) as typeof fetch);
+    await expect(httpErrClient.evaluate(request, 5000)).rejects.toThrow('HTTP 503');
+    expect(httpCalls).toBe(1);
+
+    // Tight timeout (<1000ms) must not retry
+    let tightCalls = 0;
+    const tightClient = new JevClient('https://fixture.invalid', 'test', 'FAKE', undefined, '/unused', (async () => {
+      tightCalls++;
+      throw new TypeError('fetch failed');
+    }) as typeof fetch);
+    await expect(tightClient.evaluate(request, 500)).rejects.toThrow('fetch failed');
+    expect(tightCalls).toBe(1);
+  });
 });
 
 describe('Jev candidate mapping and pipeline', () => {

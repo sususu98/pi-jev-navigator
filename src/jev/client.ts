@@ -143,20 +143,41 @@ export class JevClient {
       controller.signal.addEventListener('abort', rejectAbort, { once: true });
       if (controller.signal.aborted) rejectAbort();
     });
+    const deadline = t0 + timeoutMs;
+    const isTransientTransportError = (err: unknown): boolean => {
+      if (controller.signal.aborted || timedOut || !(err instanceof Error)) return false;
+      if (err.name === 'AbortError') return false;
+      const msg = err.message.toLowerCase();
+      const code = String((err as any).cause?.code ?? (err as any).code ?? '').toUpperCase();
+      return (err.name === 'TypeError' && msg.includes('fetch failed'))
+        || code === 'ECONNRESET' || code === 'EPIPE' || code === 'UND_ERR_SOCKET'
+        || code === 'UND_ERR_CONNECT_TIMEOUT';
+    };
+    const fetchOnce = () => this.transport(this.endpoint, {
+      method: 'POST',
+      headers: {
+        ...this.options.headers,
+        Authorization: `Bearer ${this.apiKey}`,
+        'Content-Type': 'application/json',
+        'User-Agent': USER_AGENT,
+      },
+      body: JSON.stringify(fullPayload),
+      redirect: 'error',
+      signal: controller.signal,
+    });
     const receive = async (): Promise<JevSystemOneResponse> => {
       controller.signal.throwIfAborted();
-      const response = await this.transport(this.endpoint, {
-        method: 'POST',
-        headers: {
-          ...this.options.headers,
-          Authorization: `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json',
-          'User-Agent': USER_AGENT,
-        },
-        body: JSON.stringify(fullPayload),
-        redirect: 'error',
-        signal: controller.signal,
-      });
+      let response: Response;
+      try {
+        response = await fetchOnce();
+      } catch (err) {
+        if (isTransientTransportError(err) && deadline - Date.now() >= 1000) {
+          controller.signal.throwIfAborted();
+          response = await fetchOnce();
+        } else {
+          throw err;
+        }
+      }
       const reader = response.body?.getReader();
       if (!reader) throw new Error('Empty Jev response');
       const chunks: Uint8Array[] = [];
