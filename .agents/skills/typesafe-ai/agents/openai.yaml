@@ -1,0 +1,4 @@
+interface:
+  display_name: "TypeSafe AI & Jev"
+  short_description: "TypeSafe Jev and System One best practices and patterns"
+  default_prompt: "Explain best practices for using TypeSafe Jev System One models"
