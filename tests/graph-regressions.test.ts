@@ -91,4 +91,36 @@ func (t *T) M() {}
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('skips .venv-* virtualenvs, pyvenv.cfg directories, testdata, generated dirs, and .d.ts/.pb.go artifacts', () => {
+    const root = mkdtempSync(join(tmpdir(), 'jev-venv-'));
+    try {
+      mkdirSync(join(root, 'src'));
+      writeFileSync(join(root, 'src', 'real.ts'), 'export function RealHandler() {}');
+      writeFileSync(join(root, 'src', 'types.d.ts'), 'export interface AmbientOnly {}');
+      writeFileSync(join(root, 'src', 'model.pb.go'), 'package src\nfunc ProtoArtifact() {}');
+
+      mkdirSync(join(root, '.venv-xmir', 'lib', 'site-packages', 'pip'), { recursive: true });
+      writeFileSync(join(root, '.venv-xmir', 'lib', 'site-packages', 'pip', 'rich.py'), 'def PipVendorLeak(): pass');
+
+      mkdirSync(join(root, 'my_py_env'), { recursive: true });
+      writeFileSync(join(root, 'my_py_env', 'pyvenv.cfg'), 'home = /usr/local/bin\n');
+      writeFileSync(join(root, 'my_py_env', 'helper.py'), 'def PyvenvMarkerLeak(): pass');
+
+      mkdirSync(join(root, 'internal', 'testdata'), { recursive: true });
+      writeFileSync(join(root, 'internal', 'testdata', 'sample.go'), 'package testdata\nfunc GoTestdataLeak() {}');
+
+      mkdirSync(join(root, 'src', 'generated', 'prisma'), { recursive: true });
+      writeFileSync(join(root, 'src', 'generated', 'prisma', 'client.ts'), 'export class PrismaGeneratedLeak {}');
+
+      const graph = extractor.generateTrieDSL({ rootDir: root, excludeTests: true });
+      expect(graph.dsl).toContain('real.ts->RealHandler');
+      for (const leak of ['AmbientOnly', 'ProtoArtifact', 'PipVendorLeak', 'PyvenvMarkerLeak', 'GoTestdataLeak', 'PrismaGeneratedLeak']) {
+        expect(graph.dsl).not.toContain(leak);
+      }
+      expect(graph.totalFiles).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

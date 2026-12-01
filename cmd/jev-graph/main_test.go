@@ -64,3 +64,41 @@ func TestRunSkipsNestedGitRepositories(t *testing.T) {
 		t.Fatalf("nested git repo leaked into output: %q", out)
 	}
 }
+
+func TestRunSkipsPyvenvTestdataAndGeneratedGo(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "service.go"), []byte("package main\nfunc RealService() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "api.pb.go"), []byte("package main\nfunc ProtoGenerated() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "testdata"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "testdata", "fixture.go"), []byte("package testdata\nfunc FixtureOnly() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "custom_env"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "custom_env", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "custom_env", "venv_pkg.go"), []byte("package env\nfunc VenvLeak() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"-root", root, "-quiet"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "service.go->RealService") {
+		t.Fatalf("expected RealService in output, got %q", out)
+	}
+	for _, forbidden := range []string{"ProtoGenerated", "FixtureOnly", "VenvLeak"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("unexpected symbol %s in output: %q", forbidden, out)
+		}
+	}
+}

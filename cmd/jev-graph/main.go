@@ -16,6 +16,7 @@ import (
 
 var ignoreDirs = map[string]bool{
 	".git":               true,
+	".worktrees":         true,
 	"node_modules":       true,
 	"vendor":             true,
 	"dist":               true,
@@ -27,6 +28,28 @@ var ignoreDirs = map[string]bool{
 	".pi":                true,
 	".gitnexus":          true,
 	"subagent-artifacts": true,
+	".venv":              true,
+	"venv":               true,
+	"env":                true,
+	"__pycache__":        true,
+	"site-packages":      true,
+	"dist-packages":      true,
+	"testdata":           true,
+	"generated":          true,
+	"__generated__":      true,
+	"target":             true,
+	"out":                true,
+	"coverage":           true,
+}
+
+func isIgnoredDirName(name string) bool {
+	if strings.HasPrefix(name, ".") || ignoreDirs[name] {
+		return true
+	}
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, "venv-") ||
+		strings.HasPrefix(lower, "venv_") ||
+		strings.HasPrefix(lower, "virtualenv-")
 }
 
 func isTestFile(path string) bool {
@@ -38,11 +61,16 @@ func isTestFile(path string) bool {
 		strings.HasSuffix(base, ".test.js") ||
 		strings.HasSuffix(base, ".spec.js") ||
 		strings.HasSuffix(base, "_test.py") ||
+		strings.HasSuffix(base, ".pb.go") ||
+		strings.HasSuffix(base, "_gen.go") ||
+		strings.HasSuffix(base, ".gen.go") ||
 		strings.HasPrefix(base, "test_") ||
 		strings.HasPrefix(lower, "tests/") ||
 		strings.HasPrefix(lower, "test/") ||
+		strings.HasPrefix(lower, "testdata/") ||
 		strings.Contains(lower, "/test/") ||
 		strings.Contains(lower, "/tests/") ||
+		strings.Contains(lower, "/testdata/") ||
 		strings.Contains(lower, "/mocks/") ||
 		strings.Contains(lower, "/fixtures/") {
 		return true
@@ -133,10 +161,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 
 		if info.IsDir() {
-			if strings.HasPrefix(info.Name(), ".") || ignoreDirs[info.Name()] {
+			if isIgnoredDirName(info.Name()) {
 				return filepath.SkipDir
 			}
 			if _, err := os.Stat(filepath.Join(path, ".git")); err == nil {
+				return filepath.SkipDir
+			}
+			if _, err := os.Stat(filepath.Join(path, "pyvenv.cfg")); err == nil {
 				return filepath.SkipDir
 			}
 			return nil

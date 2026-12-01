@@ -66,6 +66,13 @@ export class CodeGraphExtractor {
     '.venv',
     'venv',
     'env',
+    '__pycache__',
+    'site-packages',
+    'dist-packages',
+    'testdata',
+    'generated',
+    '__generated__',
+    '.prisma',
     'target',
     'out',
     '.next',
@@ -73,6 +80,19 @@ export class CodeGraphExtractor {
     'coverage',
     '.terraform',
   ]);
+
+  private isVirtualEnvOrIgnoredDirName(name: string, ignoreDirs: ReadonlySet<string>): boolean {
+    if (ignoreDirs.has(name)) return true;
+    const lower = name.toLowerCase();
+    return (
+      lower.startsWith('.venv-') ||
+      lower.startsWith('.venv_') ||
+      lower.startsWith('venv-') ||
+      lower.startsWith('venv_') ||
+      lower.startsWith('virtualenv-') ||
+      lower.startsWith('.virtualenv')
+    );
+  }
 
   private goFuncPattern = /func\s+(?:\([^)]+\)\s+)?([A-Z][A-Za-z0-9_]*)\s*\(/g;
   private goStructPattern = /type\s+([A-Z][A-Za-z0-9_]*)\s+struct/g;
@@ -98,11 +118,18 @@ export class CodeGraphExtractor {
       base.endsWith('.test.jsx') ||
       base.endsWith('.spec.jsx') ||
       base.endsWith('_test.py') ||
+      base.endsWith('.d.ts') ||
+      base.endsWith('.pb.go') ||
+      base.endsWith('_gen.go') ||
+      base.endsWith('.gen.go') ||
+      base.endsWith('.gen.ts') ||
       base.startsWith('test_') ||
       lower.startsWith('tests/') ||
       lower.startsWith('test/') ||
+      lower.startsWith('testdata/') ||
       lower.includes('/test/') ||
       lower.includes('/tests/') ||
+      lower.includes('/testdata/') ||
       lower.includes('/mocks/') ||
       lower.includes('/fixtures/')
     );
@@ -214,14 +241,14 @@ export class CodeGraphExtractor {
         const name = entry.name;
         if (name.startsWith('.') && name !== '.') {
           // Check if explicit dotfile/dir is allowed; otherwise skip common hidden dirs
-          if (ignoreDirs.has(name)) continue;
+          if (this.isVirtualEnvOrIgnoredDirName(name, ignoreDirs)) continue;
         }
 
         if (entry.isDirectory()) {
-          if (!ignoreDirs.has(name)) {
+          if (!this.isVirtualEnvOrIgnoredDirName(name, ignoreDirs)) {
             const childDir = path.join(currentDir, name);
-            // Skip nested git repositories / submodules / detached clones inside a workspace.
-            if (fs.existsSync(path.join(childDir, '.git'))) continue;
+            // Skip nested git repositories / submodules and Python virtual environments (pyvenv.cfg).
+            if (fs.existsSync(path.join(childDir, '.git')) || fs.existsSync(path.join(childDir, 'pyvenv.cfg'))) continue;
             walk(childDir, relDir ? `${relDir}/${name}` : name, depth + 1);
           }
         } else if (entry.isFile()) {
