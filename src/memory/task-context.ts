@@ -1,3 +1,5 @@
+import { stripInlineSkillBlocks } from '../skills/loaded-skills.js';
+
 /** `anchor` marks the branch's opening request when it falls outside the recent-turn window. */
 export interface TaskContextMessage { role: 'user' | 'assistant'; text: string; anchor?: boolean }
 export interface TaskContextStats { turns: number; messages: number; chars: number; anchor: boolean }
@@ -77,7 +79,8 @@ export function collectTaskContext(entries: readonly { type?: string; message?: 
         if (toolInfo.hasOtherTool) rawTurns[rawTurns.length - 1].hasOtherTool = true;
       }
     }
-    const text = messageText(message.content);
+    const rawText = messageText(message.content);
+    const text = message.role === 'user' ? stripInlineSkillBlocks(rawText) : rawText;
     if (!text.trim()) continue;
     if (message.role === 'user') rawTurns.push({ user: text, hasMemoryMutation: false, hasOtherTool: false });
     else if (rawTurns.length) rawTurns[rawTurns.length - 1].assistant = text;
@@ -132,7 +135,7 @@ export function collectBranchFileSignals(
       if (typeof args.path === 'string') candidatePaths.push(args.path);
       else if (typeof args.file_path === 'string') candidatePaths.push(args.file_path);
       else if (typeof args.code === 'string') {
-        const codePathRe = /\btools\s*\.\s*(?:read|edit|write)\s*\(\s*\{[\s\S]*?\bpath\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\$]*(?:\\.[^`\\$]*)*)`)/g;
+        const codePathRe = /\btools\s*\.\s*(?:read|edit|write)\s*\(\s*\{[^{}]*?\bpath\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\$]*(?:\\.[^`\\$]*)*)`)/g;
         let m: RegExpExecArray | null;
         while ((m = codePathRe.exec(args.code)) !== null) {
           const extracted = m[1] ?? m[2] ?? m[3] ?? '';

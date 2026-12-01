@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { JevNavigator } from './index.js';
-import type { DispatchDecision } from './types.js';
+import type { DispatchDecision, SkillSummary } from './types.js';
 import { TailInjector } from './injector/tail-injector.js';
 import { VECTOR_SYNC_INTERVAL_MS } from './index.js';
 import { formatRoutingStats, formatMemoryRetrieval } from './jev/stats.js';
@@ -58,6 +58,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
   type SteeringItem = { text: string; promise: Promise<Run | undefined> };
   const steeringRuns = new Map<string, SteeringItem[]>();
   const injectedSteeringRuns = new Map<string, Run[]>();
+  const sessionHostSkills = new Map<string, SkillSummary[] | undefined>();
   const ledger = new NavigationTailLedger(pi);
   const skillPolicy = new SessionSkillPolicy(pi);
   const keyFor = (ctx: ExtensionContext) => JSON.stringify([
@@ -67,6 +68,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
   pi.on('session_start', async (_event, ctx) => {
     runs.delete(keyFor(ctx));
     steeringRuns.delete(keyFor(ctx));
+    sessionHostSkills.delete(keyFor(ctx));
     ledger.clearFallback(keyFor(ctx));
     try {
       const nav = getNavigator(ctx.cwd);
@@ -106,12 +108,13 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
     const recentContext = collectTaskContext(branch);
     const branchFiles = collectBranchFileSignals(branch, ctx.cwd);
 
+    const cachedSkills = sessionHostSkills.get(key);
     const promise = (async (): Promise<Run | undefined> => {
       try {
         const decision = await nav.evaluatePrompt(event.text, [], {
           sessionFile,
           sessionId,
-        }, { signal: ctx.signal, recentContext, loadedSkillPaths, loadedMemoryRules, branchFiles });
+        }, { ...(cachedSkills !== undefined ? { skills: cachedSkills } : {}), signal: ctx.signal, recentContext, loadedSkillPaths, loadedMemoryRules, branchFiles });
         if (!decision || decision.bypassed) return undefined;
         const guidance = new TailInjector().formatTailGuidance(decision);
         const stats = [formatRoutingStats(decision)];
@@ -161,6 +164,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
       // Pi's canonical catalog includes package/custom paths and excludes disabled resources.
       const skills = hostSkills?.filter((skill) => !skill.disableModelInvocation)
         .map((skill) => ({ name: skill.name, description: skill.description, path: skill.filePath }));
+      if (skills !== undefined) sessionHostSkills.set(key, skills);
       const sessionFile = ctx.sessionManager?.getSessionFile?.();
       const sessionId = ctx.sessionManager?.getSessionId?.();
       const branch = ctx.sessionManager?.getBranch?.() ?? [];
@@ -377,6 +381,7 @@ export function registerRuntimeHooks(pi: ExtensionAPI, getNavigator: (cwd: strin
     runs.delete(keyFor(ctx));
     steeringRuns.delete(keyFor(ctx));
     injectedSteeringRuns.delete(keyFor(ctx));
+    sessionHostSkills.delete(keyFor(ctx));
     ledger.clearFallback(keyFor(ctx));
     skillPolicy.clear(keyFor(ctx));
   });

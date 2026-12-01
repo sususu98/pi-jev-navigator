@@ -191,6 +191,8 @@ export interface JevNavigatorConfig {
   maxChoiceOptions?: number;
   enableTailInjection?: boolean;
   enableSubsystems?: boolean;
+  /** Whether to include per-file choice routing alongside subsystem directory routing (default true). */
+  enableTargetFiles?: boolean;
   enableSkills?: boolean;
   enableMemories?: boolean;
   executionMode?: ExecutionMode;

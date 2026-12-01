@@ -43,9 +43,12 @@ export interface RequestCapacityEstimate {
 const CLEF_ENVELOPE_TOKENS = 61; // <|im_start|>system...STATE:\n (36) + \n\nSCHEMA FIELDS:\n (7) + suffix (18)
 const CLEF_FIELD_BASE_TOKENS = 33; // \nFIELD i\nID:...\nINSTRUCTION: (24) + \nALLOWED OPTIONS:\n (6) + END FIELD\n (3)
 const CLEF_NOUL_DEFAULT_OPTIONS_TOKENS = 48; // 2 default true/false option lines in encode_record()
-const CLEF_OPTION_PREFIX_TOKENS = 6; // "OPTION j: " (5) + "\n" (1)
-const CLEF_ASCII_BYTES_PER_TOKEN = 4.40;
-const CLEF_NON_ASCII_BYTES_PER_TOKEN = 3.12;
+// "OPTION " + ": " + "\n" + Python json.dumps(", " / ": ") spacing overhead before option index digits
+const CLEF_OPTION_BASE_TOKENS = 9;
+const CLEF_ASCII_PROSE_BYTES_PER_TOKEN = 4.25;
+const CLEF_DIGIT_BYTES_PER_TOKEN = 1.75;
+const CLEF_PATH_PUNCT_BYTES_PER_TOKEN = 2.20;
+const CLEF_NON_ASCII_BYTES_PER_TOKEN = 2.95;
 const CLEF_ESCAPED_NEWLINE_TOKEN_WEIGHT = 0.58;
 
 export function isClefModel(model: string): boolean {
@@ -60,10 +63,19 @@ function estimateClefTextTokens(text: string): number {
   const utf8Bytes = Buffer.byteLength(text, 'utf8');
   const extraBytes = Math.max(0, utf8Bytes - text.length);
   const nonAsciiBytes = Math.min(utf8Bytes, extraBytes * 1.5);
-  const asciiBytes = utf8Bytes - nonAsciiBytes;
+  let digits = 0;
+  let pathPunct = 0;
   let escapedNewlines = 0;
-  for (let i = 0; (i = text.indexOf('\\n', i)) !== -1; i += 2) escapedNewlines++;
-  return asciiBytes / CLEF_ASCII_BYTES_PER_TOKEN
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 48 && code <= 57) digits++;
+    else if (code === 47 || code === 95) pathPunct++; // '/' or '_'
+    else if (code === 92 && text.charCodeAt(i + 1) === 110) escapedNewlines++;
+  }
+  const asciiOther = Math.max(0, utf8Bytes - nonAsciiBytes - digits - pathPunct);
+  return digits / CLEF_DIGIT_BYTES_PER_TOKEN
+    + pathPunct / CLEF_PATH_PUNCT_BYTES_PER_TOKEN
+    + asciiOther / CLEF_ASCII_PROSE_BYTES_PER_TOKEN
     + nonAsciiBytes / CLEF_NON_ASCII_BYTES_PER_TOKEN
     + escapedNewlines * CLEF_ESCAPED_NEWLINE_TOKEN_WEIGHT;
 }
@@ -75,19 +87,21 @@ function estimateClefQuestionTokens(question: JevQuestion): number {
     if (!question.criteria) {
       tokens += CLEF_NOUL_DEFAULT_OPTIONS_TOKENS;
     } else {
+      let idx = 0;
       for (const key of ['true', 'false'] as const) {
-        tokens += CLEF_OPTION_PREFIX_TOKENS
+        tokens += CLEF_OPTION_BASE_TOKENS + String(idx++).length
           + estimateClefTextTokens(JSON.stringify({ description: question.criteria[key], option_id: key }));
       }
     }
   } else if (question.type === 'choice') {
+    let idx = 0;
     for (const [key, description] of Object.entries(question.criteria)) {
-      tokens += CLEF_OPTION_PREFIX_TOKENS
+      tokens += CLEF_OPTION_BASE_TOKENS + String(idx++).length
         + estimateClefTextTokens(JSON.stringify({ description, option_id: String(key) }));
     }
   } else {
     for (let i = 0; i < question.criteria.length; i++) {
-      tokens += CLEF_OPTION_PREFIX_TOKENS
+      tokens += CLEF_OPTION_BASE_TOKENS + String(i).length
         + estimateClefTextTokens(JSON.stringify({ description: question.criteria[i], option_id: String(i) }));
     }
   }

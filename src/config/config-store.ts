@@ -7,6 +7,7 @@ export { isValidCustomHeaders } from './headers.js';
 import * as jsonc from 'jsonc-parser/lib/esm/main.js';
 import { JevNavigatorConfig, ExecutionMode } from '../types.js';
 import { resolveGitContext } from '../graph/git.js';
+import { isSystemRootOrHome } from '../graph/codegraph.js';
 import { isProtectedConfigPath, writeSafeConfig } from './safe-file.js';
 import { redactSensitive, sensitiveValues } from './redact.js';
 import { resolveEmbeddingKey } from '../memory/vector-index.js';
@@ -30,6 +31,7 @@ export const DEFAULT_CONFIG: Required<Omit<JevNavigatorConfig, 'apiKey' | 'keyFi
   maxChoiceOptions: 255,
   enableTailInjection: true,
   enableSubsystems: true,
+  enableTargetFiles: true,
   enableSkills: true,
   enableMemories: true,
   executionMode: 'auto',
@@ -68,7 +70,7 @@ const DEPRECATED_KEYWORD_KEYS = new Set(['enableKeywordExpansion', 'keywordModel
 const DEPRECATED_KEYWORD_DIAGNOSTIC = '⚠️ Gemini keyword expansion was removed; enableKeywordExpansion/keywordModel/keywordTimeoutMs are ignored.';
 const CONFIG_KEYS = new Set<keyof JevNavigatorConfig>([
   'headers', 'perRequestContext', 'perQuestionContext', 'contextSafetyFactor', 'maxChoiceOptions',
-  'apiKey', 'keyFilePath', 'endpoint', 'baseUrl', 'model', 'enableTailInjection', 'enableSubsystems',
+  'apiKey', 'keyFilePath', 'endpoint', 'baseUrl', 'model', 'enableTailInjection', 'enableSubsystems', 'enableTargetFiles',
   'enableSkills', 'enableMemories', 'executionMode', 'timeoutMs', 'routingBudgetMs', 'skipLoadedSkills', 'skipLoadedMemories',
   'maxMemoryGuards', 'maxInjectedMemoryGuards', 'maxInjectedSkills', 'skillApplicabilityThreshold', 'memoryApplicabilityThreshold', 'memoryCandidateLimit', 'memoryCandidateTokens',
   'enableVectorRecall', 'embeddingEndpoint', 'embeddingKeyFile', 'embeddingModel', 'embeddingDims', 'embeddingTimeoutMs', 'vectorCandidateLimit',
@@ -119,7 +121,7 @@ function validateLayer(value: unknown, label: string, diagnostics: string[]): La
       : key === 'apiKey' || key === 'keyFilePath' || key === 'endpoint' || key === 'model'
           || key === 'embeddingEndpoint' || key === 'embeddingKeyFile' || key === 'embeddingModel'
         ? typeof rawValue === 'string' && rawValue.length > 0
-        : ['enableTailInjection', 'enableSubsystems', 'enableSkills', 'enableMemories', 'logDecisions', 'enableVectorRecall', 'skipLoadedSkills', 'skipLoadedMemories'].includes(key)
+        : ['enableTailInjection', 'enableSubsystems', 'enableTargetFiles', 'enableSkills', 'enableMemories', 'logDecisions', 'enableVectorRecall', 'skipLoadedSkills', 'skipLoadedMemories'].includes(key)
           ? typeof rawValue === 'boolean'
           : key === 'ignoreDirs'
             ? Array.isArray(rawValue) && rawValue.every((item) => typeof item === 'string')
@@ -288,18 +290,66 @@ export class JevConfigStore {
       }
     }
 
-    for (const entry of entries) {
-      const normalized = this.normalizePathCandidate(entry.path);
+    const resolvedEntries = entries.map((entry) => ({
+      ...entry,
+      normalized: this.normalizePathCandidate(entry.path),
+    }));
+
+    for (const entry of resolvedEntries) {
       if (
-        normalized === resolvedProject ||
-        normalized === resolvedMain ||
-        normalized === resolvedWorktree
+        entry.normalized === resolvedProject ||
+        entry.normalized === resolvedMain ||
+        entry.normalized === resolvedWorktree
       ) {
         const validated = validateLayer(entry.config, `projects[${entry.path}]`, this.diagnostics);
         return Object.fromEntries(
           Object.entries(validated).filter(([k]) => !PROTECTED_PROJECT_KEYS.has(k as ConfigKey))
         );
       }
+    }
+
+    // Subdirectory inheritance for non-git document/project trees (e.g. docs-root/2026/weekly):
+    // never inherit from ~/system roots, across a .git repo boundary, or from multi-repo workspace containers.
+    const isMultiRepoContainer = (dirPath: string): boolean => {
+      try {
+        let childRepos = 0;
+        for (const dirent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+          if (!dirent.isDirectory() || dirent.name.startsWith('.')) continue;
+          if (fs.existsSync(path.join(dirPath, dirent.name, '.git'))) {
+            if (++childRepos >= 2) return true;
+          }
+        }
+      } catch { /* unreadable dir */ }
+      return false;
+    };
+
+    const crossesGitBoundary = (ancestor: string, target: string): boolean => {
+      let cur = target;
+      while (cur && cur !== ancestor) {
+        if (fs.existsSync(path.join(cur, '.git'))) return true;
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+      return false;
+    };
+
+    let bestSubdirMatch: (typeof resolvedEntries)[number] | undefined;
+    for (const entry of resolvedEntries) {
+      if (isSystemRootOrHome(entry.normalized, this.homeDir)) continue;
+      const rel = path.relative(entry.normalized, resolvedProject);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      if (crossesGitBoundary(entry.normalized, resolvedProject)) continue;
+      if (isMultiRepoContainer(entry.normalized)) continue;
+      if (!bestSubdirMatch || entry.normalized.length > bestSubdirMatch.normalized.length) {
+        bestSubdirMatch = entry;
+      }
+    }
+    if (bestSubdirMatch) {
+      const validated = validateLayer(bestSubdirMatch.config, `projects[${bestSubdirMatch.path}]`, this.diagnostics);
+      return Object.fromEntries(
+        Object.entries(validated).filter(([k]) => !PROTECTED_PROJECT_KEYS.has(k as ConfigKey))
+      );
     }
     return {};
   }
@@ -315,9 +365,9 @@ export class JevConfigStore {
     for (const key of Object.keys(valid) as ConfigKey[]) this.explicitKeys.add(key);
   }
 
-  public toggle(feature: 'subsystems' | 'skills' | 'memories' | 'mode'): { key: string; newValue: boolean | string } {
+  public toggle(feature: 'subsystems' | 'files' | 'skills' | 'memories' | 'mode'): { key: string; newValue: boolean | string } {
     const mapping = {
-      subsystems: 'enableSubsystems', skills: 'enableSkills', memories: 'enableMemories',
+      subsystems: 'enableSubsystems', files: 'enableTargetFiles', skills: 'enableSkills', memories: 'enableMemories',
     } as const;
     if (feature === 'mode') {
       const modes: ExecutionMode[] = ['auto', 'parallel', 'unified'];

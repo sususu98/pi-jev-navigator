@@ -776,4 +776,132 @@ run this` } },
       fs.rmSync(proj, { recursive: true, force: true });
     });
   });
+
+  describe('inline skill stripping, codemode array/bash skill reads, enableTargetFiles, and root subsystem cleanup', () => {
+    it('strips inline <skill> bodies on routing/recall copies while marking skill loaded and keeping raw telemetry prompt', async () => {
+      const home = tempDir();
+      const proj = tempDir();
+      fs.mkdirSync(path.join(home, '.pi', 'agent', 'secrets'), { recursive: true });
+      fs.writeFileSync(path.join(home, '.pi', 'agent', 'secrets', 'jev.key'), 'test-key', { mode: 0o600 });
+      fs.mkdirSync(path.join(proj, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(proj, 'src', 'handler.go'), 'package src\nfunc HandleRequest() {}\n');
+      fs.writeFileSync(path.join(proj, 'main.go'), 'package main\nfunc MainEntry() {}\n');
+
+      const skillA = path.join(home, '.agents', 'skills', 'local-cpa', 'SKILL.md');
+      const skillB = path.join(home, '.agents', 'skills', 'kr-deploy', 'SKILL.md');
+      fs.mkdirSync(path.dirname(skillA), { recursive: true });
+      fs.mkdirSync(path.dirname(skillB), { recursive: true });
+      fs.writeFileSync(skillA, '---\nname: local-cpa\ndescription: Local CPA\n---\n# Body A\n');
+      fs.writeFileSync(skillB, '---\nname: kr-deploy\ndescription: KR deploy\n---\n# Body B\n');
+
+      let capturedBody: any;
+      const mockTransport = async (_url: any, init: any) => {
+        capturedBody = JSON.parse(init.body);
+        const questions = capturedBody.questions || {};
+        const answers: Record<string, any> = {};
+        for (const [k, q] of Object.entries(questions) as [string, any][]) {
+          if (k === 'q1_target_subsystem') {
+            // Both "." (dir_0) and "src" (dir_1) above secondary threshold -> "." should be pruned in favor of "src"
+            answers[k] = {
+              type: 'choice',
+              choice: 'dir_0',
+              confidence: 0.55,
+              probabilities: { dir_0: 0.55, dir_1: 0.35, none_or_new: 0.10 },
+            };
+          } else if (q.type === 'choice') {
+            answers[k] = { type: 'choice', choice: 'none_or_new', confidence: 1, probabilities: { none_or_new: 1 } };
+          } else if (q.type === 'noul') {
+            answers[k] = { type: 'noul', noul: 0.2 };
+          }
+        }
+        return new Response(JSON.stringify({
+          model: 'clef-flash',
+          answers,
+          usage: { input_tokens: 200, output_tokens: 0 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+
+      const nav = new JevNavigator(proj, { enableTargetFiles: false, enableMemories: false }, home, mockTransport as any);
+      const rawPrompt = `<skill name="local-cpa" location="${skillA}">\n${'LONG_INTERNAL_SKILL_DOC '.repeat(300)}\n</skill>\n检查网关健康状态`;
+      const decision = await nav.evaluatePrompt(rawPrompt, [], { sessionId: 'sess-inline' }, {
+        skills: [
+          { name: 'local-cpa', description: 'Local CPA', path: skillA },
+          { name: 'kr-deploy', description: 'KR deploy', path: skillB },
+        ],
+      });
+
+      expect(decision).toBeDefined();
+      // 1. state.user_task stripped huge skill body
+      expect(capturedBody.state.user_task).toBe('[Invoked skill: local-cpa]\n检查网关健康状态');
+      expect(capturedBody.state.user_task).not.toContain('LONG_INTERNAL_SKILL_DOC');
+      // 2. enableTargetFiles: false omitted q1_target_files while keeping q1_target_subsystem and codebase_trie_map
+      expect(capturedBody.questions.q1_target_subsystem).toBeDefined();
+      expect(capturedBody.questions.q1_target_files).toBeUndefined();
+      expect(capturedBody.state.codebase_trie_map).toContain('HandleRequest');
+      // 3. Inline <skill> automatically excluded local-cpa from candidate questions
+      const skillNamesSent = Object.keys(capturedBody.questions)
+        .filter((k) => k.startsWith('q2_skill_'))
+        .map((k) => capturedBody.questions[k].instructions.candidate.name);
+      expect(skillNamesSent).toEqual(['kr-deploy']);
+      // 4. Redundant "." dropped when specific subdirectory "src" also matched
+      expect(decision?.targetSubsystems).toEqual(['src']);
+      // 5. Telemetry logs decision_ts matching decision.decisionTs and preserves original prompt
+      const logDir = path.join(home, '.pi', 'agent', 'jev-sessions');
+      const files = fs.readdirSync(logDir, { recursive: true }).filter((f) => String(f).endsWith('.jsonl')) as string[];
+      const rec = JSON.parse(fs.readFileSync(path.join(logDir, files[0]), 'utf8').trim().split('\n').pop()!);
+      expect(rec.decision_ts).toBe(decision?.decisionTs);
+      expect(rec.skills_skipped_loaded).toBe(1);
+
+      // 6. Codemode array/variable & bash cat SKILL.md read detection
+      const branch = [
+        {
+          type: 'message',
+          message: {
+            role: 'assistant',
+            content: [
+              {
+                type: 'toolCall',
+                id: 'cm_arr',
+                name: 'codemode',
+                arguments: {
+                  code: `const paths = [${JSON.stringify(skillA)}]; await Promise.all(paths.map(path => tools.read({ path })));`,
+                },
+              },
+              {
+                type: 'toolCall',
+                id: 'bash_cat',
+                name: 'bash',
+                arguments: { command: `cat ${JSON.stringify(skillB)}` },
+              },
+              {
+                type: 'toolCall',
+                id: 'bash_ls_ignore',
+                name: 'bash',
+                arguments: { command: `ls -la /fake/ls-only/SKILL.md` },
+              },
+              {
+                type: 'toolCall',
+                id: 'cm_mixed_ignore',
+                name: 'codemode',
+                arguments: {
+                  code: `await tools.read({ path: "src/handler.go" }); await tools.write({ path: "/fake/written/SKILL.md", content: "x" });`,
+                },
+              },
+            ],
+          },
+        },
+        { type: 'message', message: { role: 'toolResult', toolCallId: 'cm_arr', isError: false, content: 'ok' } },
+        { type: 'message', message: { role: 'toolResult', toolCallId: 'bash_cat', isError: false, content: 'ok' } },
+        { type: 'message', message: { role: 'toolResult', toolCallId: 'bash_ls_ignore', isError: false, content: 'ok' } },
+        { type: 'message', message: { role: 'toolResult', toolCallId: 'cm_mixed_ignore', isError: false, content: 'ok' } },
+      ];
+      const loaded = collectLoadedSkillPaths(branch, proj, home);
+      expect(loaded.has(normalizeSkillPath(skillA, proj, home))).toBe(true);
+      expect(loaded.has(normalizeSkillPath(skillB, proj, home))).toBe(true);
+      expect(loaded.size).toBe(2);
+
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(proj, { recursive: true, force: true });
+    });
+  });
 });

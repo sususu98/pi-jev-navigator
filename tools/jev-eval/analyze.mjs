@@ -122,6 +122,7 @@ function main() {
   const decisions = [];
   const outcomes = [];
   const outcomeByDecision = new Map(); // key -> outcome
+  const outcomesBySession = new Map(); // session_id -> outcome[]
 
   for (const file of files) {
     try {
@@ -138,6 +139,12 @@ function main() {
           outcomes.push(r);
           const key = `${r.session_id || ''}:${r.decision_ts || 0}`;
           outcomeByDecision.set(key, r);
+          const sid = r.session_id || '';
+          if (sid) {
+            let list = outcomesBySession.get(sid);
+            if (!list) { list = []; outcomesBySession.set(sid, list); }
+            list.push(r);
+          }
         } else {
           decisions.push({ ...r, _dateStr: dateStr });
         }
@@ -208,8 +215,14 @@ function main() {
     if (!d.session_file) continue;
     eligibleDecisions++;
 
-    const key = `${d.session_id || ''}:${d.ts || 0}`;
-    const outcome = outcomeByDecision.get(key);
+    const exactKey = `${d.session_id || ''}:${d.decision_ts ?? d.ts ?? 0}`;
+    let outcome = outcomeByDecision.get(exactKey);
+    if (!outcome && d.session_id && typeof d.ts === 'number') {
+      const candidates = outcomesBySession.get(d.session_id) || [];
+      outcome = candidates.find((o) => typeof o.decision_ts === 'number'
+        && d.ts >= o.decision_ts && d.ts - o.decision_ts <= 15000
+        && (o.prompt || '') === (d.prompt || ''));
+    }
 
     const messages = loadSessionMessages(d.session_file);
     if (!messages || !messages.length) continue;

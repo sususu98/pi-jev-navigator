@@ -114,4 +114,25 @@ describe('bounded branch-local routing context',()=>{
       { role: 'assistant', text: '完整原文件一次性 ASR 逐字转写结果如下' },
     ]);
   });
+
+  it('strips expanded inline <skill location="..."> bodies from task context while keeping user instructions', () => {
+    const hugeBody = '# Huge SOP\n' + 'curl -s http://127.0.0.1:8317/v0/management\n'.repeat(400);
+    const nestedExample = '```xml\n<skill name="demo">example</skill>\n```\n';
+    const entries = [
+      {
+        type: 'message',
+        message: {
+          role: 'user',
+          content: `<skill name="local-cpa" location="/Users/example/.agents/skills/local-cpa/SKILL.md">\n${nestedExample}${hugeBody}</skill>\n查看最近 5 分钟错误日志`,
+        },
+      },
+      { type: 'message', message: { role: 'assistant', content: '已定位错误日志' } },
+    ];
+    const collected = collectTaskContext(entries);
+    expect(collected).toEqual([
+      { role: 'user', text: '[Invoked skill: local-cpa]\n查看最近 5 分钟错误日志' },
+      { role: 'assistant', text: '已定位错误日志' },
+    ]);
+    expect(JSON.stringify(collected)).not.toContain('management');
+  });
 });

@@ -125,6 +125,8 @@ export class JevDualPipeline {
       if (!hasOverview) {
         delete questions.q1_target_subsystem;
         delete questions.q1_target_files;
+      } else if (config.enableTargetFiles === false) {
+        delete questions.q1_target_files;
       }
       const model = this.client.getModel();
       const limits = this.client.getCapacityLimits(config);

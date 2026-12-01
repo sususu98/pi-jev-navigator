@@ -284,4 +284,57 @@ const writeConfig = (file: string, contents: string) => {
     assert.equal(store.get().enableSubsystems, false);
     assert.equal(store.get().timeoutMs, 3333);
   });
+
+  it('inherits non-git document tree rules into subdirectories while stopping at git or multi-repo boundaries', () => {
+    const home = temp();
+    const docsRoot = temp();
+    const docsSub = join(docsRoot, '00', 'weekly', '2026');
+    const workspaceContainer = temp();
+    const repoA = join(workspaceContainer, 'repo-a');
+    const repoB = join(workspaceContainer, 'repo-b');
+    const scratchInWorkspace = join(workspaceContainer, 'scratch-notes');
+    try {
+      mkdirSync(docsSub, { recursive: true });
+      mkdirSync(join(repoA, '.git'), { recursive: true });
+      mkdirSync(join(repoB, '.git'), { recursive: true });
+      mkdirSync(scratchInWorkspace, { recursive: true });
+
+      writeConfig(join(home, '.pi', 'agent', 'jev-config.jsonc'), JSON.stringify({
+        enableSubsystems: true,
+        enableTargetFiles: true,
+        projects: {
+          '~': { enableSubsystems: false, enableSkills: false },
+          [docsRoot]: { enableSubsystems: false },
+          [workspaceContainer]: { enableSubsystems: false, enableTargetFiles: false },
+        },
+      }));
+
+      // 1. Deep non-git document subdirectory inherits docsRoot rule
+      const subStore = new JevConfigStore(docsSub, {}, home);
+      assert.equal(subStore.get().enableSubsystems, false);
+
+      // 2. Exact multi-repo container matches its own rule
+      const wsExact = new JevConfigStore(workspaceContainer, {}, home);
+      assert.equal(wsExact.get().enableSubsystems, false);
+      assert.equal(wsExact.get().enableTargetFiles, false);
+
+      // 3. Child git repo and child folder inside multi-repo container do NOT inherit container rule
+      const repoStore = new JevConfigStore(repoA, {}, home);
+      assert.equal(repoStore.get().enableSubsystems, true);
+      assert.equal(repoStore.get().enableTargetFiles, true);
+
+      const scratchStore = new JevConfigStore(scratchInWorkspace, {}, home);
+      assert.equal(scratchStore.get().enableSubsystems, true);
+
+      // 4. Toggle target files switch works cleanly
+      const toggled = repoStore.toggle('files');
+      assert.equal(toggled.key, 'enableTargetFiles');
+      assert.equal(toggled.newValue, false);
+      assert.equal(repoStore.get().enableTargetFiles, false);
+    } finally {
+      for (const dir of [docsRoot, workspaceContainer, home]) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
 });

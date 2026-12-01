@@ -17,7 +17,7 @@ import { redactSensitive, sensitiveValues } from './config/redact.js';
 import { JevDualPipeline } from './jev/pipeline.js';
 import { formatRoutingStats, formatMemoryRetrieval } from './jev/stats.js';
 import { resolveGitContext } from './graph/git.js';
-import { normalizeSkillPath } from './skills/loaded-skills.js';
+import { extractInlineSkillPaths, normalizeSkillPath, stripInlineSkillBlocks } from './skills/loaded-skills.js';
 import { isMemoryRuleLoaded, normalizeMemoryRule } from './memory/loaded-memories.js';
 import { registerRuntimeHooks } from './runtime.js';
 import type { JevNavigatorConfig, DispatchDecision, SkillSummary, MemoryRetrievalStats } from './types.js';
@@ -158,7 +158,9 @@ export class JevNavigator {
       if (!this.hasApiKey() || effectiveSignal?.aborted) return null;
       const secrets = this.knownSecrets(config);
       const recentContext = redactSensitive(boundTaskContext(options.recentContext), secrets) as TaskContextMessage[];
-      const safePrompt = redactSensitive(userPrompt, secrets) as string;
+      const redactedPrompt = redactSensitive(userPrompt, secrets) as string;
+      const strippedPrompt = stripInlineSkillBlocks(redactedPrompt);
+      const safePrompt = strippedPrompt || redactedPrompt;
       const safeBranchFiles = Array.isArray(options.branchFiles)
         ? (redactSensitive(options.branchFiles.slice(0, 6), secrets) as string[]).filter(Boolean)
         : [];
@@ -188,8 +190,13 @@ export class JevNavigator {
           : [...options.skills, ...this.collector.collectLearnedSkills(this.projectRoot)];
         const deduped: SkillSummary[] = [];
         const names = new Set<string>();
-        const loadedSet = config.skipLoadedSkills !== false && options.loadedSkillPaths
-          ? (options.loadedSkillPaths instanceof Set ? options.loadedSkillPaths : new Set(options.loadedSkillPaths))
+        const inlinePaths = config.skipLoadedSkills !== false ? extractInlineSkillPaths(userPrompt) : [];
+        const loadedSet = config.skipLoadedSkills !== false && (options.loadedSkillPaths || inlinePaths.length > 0)
+          ? (() => {
+            const set = new Set<string>(options.loadedSkillPaths ?? []);
+            for (const p of inlinePaths) set.add(normalizeSkillPath(p, this.projectRoot, this.homeDir));
+            return set;
+          })()
           : undefined;
 
         for (const skill of rawCandidates) {
@@ -212,7 +219,7 @@ export class JevNavigator {
 
       // Run synchronous SQLite FTS5 lexical recall concurrently while async vector search is in flight.
       const preparedLexical = config.enableMemories !== false
-        ? this.memoryRetriever.prepareLexical(userPrompt, this.projectRoot, {
+        ? this.memoryRetriever.prepareLexical(safePrompt, this.projectRoot, {
           maxCandidates: config.memoryCandidateLimit,
           maxTokens: config.memoryCandidateTokens,
           signal: effectiveSignal,
@@ -363,6 +370,7 @@ export class JevNavigator {
     }
     const guards = decision.activatedMemoryGuards ?? (decision.activatedMemoryGuard ? [decision.activatedMemoryGuard] : []);
     this.writeTelemetry(userPrompt, {
+      ...(decision.decisionTs !== undefined ? { decision_ts: decision.decisionTs } : {}),
       latency_ms: decision.latencyMs, input_tokens: decision.inputTokens, ...extra,
       timing: decision.timing,
       skill_candidates: decision.skillCandidates,
@@ -468,7 +476,7 @@ export default function registerJevNavigatorExtension(
         `• Project Root: ${status.projectRoot}`,
         `• Git Branch: ${status.branch} | Worktree: ${status.isWorktree} | Main: ${status.mainRepoRoot}`,
         `• Execution Mode: ${config.executionMode} (Timeout: ${config.timeoutMs}ms)`,
-        `• Subsystems: ${config.enableSubsystems} | Skills: ${config.enableSkills} | Memories: ${config.enableMemories}`,
+        `• Subsystems: ${config.enableSubsystems} (Files: ${config.enableTargetFiles !== false}) | Skills: ${config.enableSkills} | Memories: ${config.enableMemories}`,
         `• API Key Bound: ${status.apiKeyConfigured ? 'YES' : 'NO — set TYPESAFE_API_KEY or ~/.pi/agent/secrets/jev.key'}`,
         `• Codebase: ${status.codebaseFilesIndexed} files (~${status.estimatedTokens} estimated tokens)`,
         `• Catalogs: ${status.skillsCollected} standalone skills | ${status.memoriesCollected} eligible memories`,
@@ -488,14 +496,16 @@ export default function registerJevNavigatorExtension(
     },
   });
   pi.registerCommand('jev-toggle', {
-    description: 'Toggle feature: /jev-toggle <skills|mem|subsystems|mode>',
+    description: 'Toggle feature: /jev-toggle <skills|mem|subsystems|files|mode>',
     handler: async (args, ctx) => {
-      const aliases: Record<string, 'skills' | 'memories' | 'subsystems' | 'mode'> = {
+      const aliases: Record<string, 'skills' | 'memories' | 'subsystems' | 'files' | 'mode'> = {
         skills: 'skills', skill: 'skills', mem: 'memories', memory: 'memories', memories: 'memories',
-        subsystems: 'subsystems', subsystem: 'subsystems', dirs: 'subsystems', mode: 'mode',
+        subsystems: 'subsystems', subsystem: 'subsystems', dirs: 'subsystems',
+        files: 'files', file: 'files', 'target-files': 'files', targetfiles: 'files',
+        mode: 'mode',
       };
       const feature = aliases[args.trim().toLowerCase()];
-      if (!feature) { ctx.ui.notify('Usage: /jev-toggle <skills | mem | subsystems | mode>', 'warning'); return; }
+      if (!feature) { ctx.ui.notify('Usage: /jev-toggle <skills | mem | subsystems | files | mode>', 'warning'); return; }
       const store = getNavigator(ctx.cwd).getConfigStore();
       const result = store.toggle(feature);
       const savedPath = store.saveProjectConfig();

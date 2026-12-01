@@ -40,9 +40,21 @@ function parseArgumentsObject(argumentsPayload: unknown): Record<string, unknown
   return undefined;
 }
 
+function extractBashSkillReads(command: string): string[] {
+  if (!command || !/skill\.md/i.test(command)) return [];
+  const results: string[] = [];
+  const cmdRe = /\b(?:cat|head|sed)\b[^\n;|&]*?(?:(?:"([^"\n]*?\/SKILL\.md)"|'([^'\n]*?\/SKILL\.md)')|([\w.~/@+-][\w.~/@+-]*?\/SKILL\.md))/gi;
+  let m: RegExpExecArray | null;
+  while ((m = cmdRe.exec(command)) !== null) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (raw && !raw.includes('*')) results.push(raw);
+  }
+  return results;
+}
+
 /**
- * Extract SKILL.md paths read by either a direct `read` toolCall or a `codemode`
- * script invoking `tools.read({ path: "...SKILL.md" })`.
+ * Extract SKILL.md paths read by a direct `read` / `bash` toolCall or a `codemode`
+ * script invoking `tools.read(...)` (including array/variable literal patterns) or `tools.bash(...)`.
  */
 function extractSkillReadPaths(part: { name?: unknown; arguments?: unknown }): string[] {
   const args = parseArgumentsObject(part.arguments);
@@ -51,16 +63,35 @@ function extractSkillReadPaths(part: { name?: unknown; arguments?: unknown }): s
     const p = typeof args.path === 'string' ? args.path.trim() : '';
     return /skill\.md$/i.test(p) ? [p] : [];
   }
+  if (part.name === 'bash') {
+    return typeof args.command === 'string' ? extractBashSkillReads(args.command) : [];
+  }
   if (part.name === 'codemode' && typeof args.code === 'string') {
-    const results: string[] = [];
-    // Match tools.read({ ... path: "..." | '...' | `...` ... })
-    const readCallRe = /\btools\s*\.\s*read\s*\(\s*\{[\s\S]*?\bpath\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\$]*(?:\\.[^`\\$]*)*)`)/g;
+    const results = new Set<string>();
+    // 1. Direct tools.read({ ... path: "..." | '...' | `...` ... }) without bridging across '}'
+    const readCallRe = /\btools\s*\.\s*read\s*\(\s*\{[^{}]*?\bpath\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\$]*(?:\\.[^`\\$]*)*)`)/g;
     let m: RegExpExecArray | null;
     while ((m = readCallRe.exec(args.code)) !== null) {
       const raw = (m[1] ?? m[2] ?? m[3] ?? '').trim();
-      if (raw && /skill\.md$/i.test(raw)) results.push(raw);
+      if (raw && /skill\.md$/i.test(raw)) results.add(raw);
     }
-    return results;
+    // 2. Array/variable literal patterns only when tools.read is called with a variable or shorthand { path }
+    const hasDynamicRead = /\btools\s*\.\s*read\s*\(\s*(?:\{[^{}]*?\bpath\s*(?:,|\}|:\s*[A-Za-z_$])|[A-Za-z_$])/.test(args.code);
+    if (hasDynamicRead) {
+      const withoutMutations = args.code
+        .replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '')
+        .replace(/\btools\s*\.\s*(?:write|edit|bash)\s*\(\s*\{[^{}]*\}\s*\)/g, '');
+      const strLiteralRe = /(?:"([^"\\\n]*?\/SKILL\.md)"|'([^'\\\n]*?\/SKILL\.md)'|`([^`\\$\n]*?\/SKILL\.md)`)/gi;
+      while ((m = strLiteralRe.exec(withoutMutations)) !== null) {
+        const raw = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+        if (raw && !raw.includes('*')) results.add(raw);
+      }
+    }
+    // 3. Embedded tools.bash cat/head/sed SKILL.md reads
+    if (/\btools\s*\.\s*bash\s*\(/.test(args.code)) {
+      for (const p of extractBashSkillReads(args.code)) results.add(p);
+    }
+    return [...results];
   }
   return [];
 }
@@ -79,6 +110,24 @@ export function extractInlineSkillPaths(text: string): string[] {
     if (raw) results.push(raw);
   }
   return results;
+}
+
+/**
+ * Replace expanded inline `<skill ... location="...">...body...</skill>` blocks with a
+ * compact 1-line marker strictly for local routing/recall copies, preventing 15-25KB
+ * SKILL.md bodies from bloating FTS5 trigram queries, embeddings, and Jev state tokens.
+ * Never used to mutate wire messages or persisted transcripts.
+ */
+export function stripInlineSkillBlocks(text: string): string {
+  if (!text || !text.includes('<skill')) return text;
+  return text.replace(
+    /<skill\b([^>]*\blocation=(?:"[^"]+"|'[^']+')[^>]*)>(?:(?!<skill\b[^>]*\blocation=)[\s\S])*<\/skill>/gi,
+    (_full, attrs: string) => {
+      const nameMatch = /\bname=(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
+      const name = nameMatch ? (nameMatch[1] ?? nameMatch[2] ?? '').trim() : '';
+      return name ? `[Invoked skill: ${name}]` : '[Invoked skill]';
+    }
+  ).trim();
 }
 
 /**
